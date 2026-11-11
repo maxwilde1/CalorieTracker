@@ -850,3 +850,115 @@ photo = esp_camera_fb_get();
 
 ---
 
+# Mobile App + AI Integration
+allows react native app communciation with supabase:
+cd mobile
+npx expo install @supabase/supabase-js react-native-url-polyfill
+
+
+- Source code: Instructions you write that tell your app what to do.
+- src: Short for source. Folder containing your app's code.
+- lib: Short for library. Folder for reusable code, like your Supabase connection.
+- .ts: TypeScript file, used for logic and API connections.
+- .tsx: TypeScript file used for React interfaces (screens, buttons, etc.).
+For CalorieTracker: src/lib/supabase.ts will connect your mobile app to Supabase, allowing different screens to access your cloud data.
+
+
+
+## added in
+// Adds URL compatibility for React Native
+import 'react-native-url-polyfill/auto';
+
+// Imports Supabase's connection function
+import { createClient } from '@supabase/supabase-js';
+
+// Your Supabase project's URL
+const supabaseUrl = 'https://hwddccoutsqxadvmknee.supabase.co';
+
+// Your public Supabase API key
+const supabaseKey = 'PASTE_YOUR_PUBLISHABLE_KEY_HERE';
+
+// Creates a reusable connection to Supabase
+export const supabase = createClient(supabaseUrl, supabaseKey);
+
+and 
+
+// Tests whether the app can communicate with Supabase
+export async function testSupabaseConnection() {
+
+  // Requests the list of storage buckets
+  const { data, error } = await supabase.storage.listBuckets();
+
+  // Checks whether Supabase returned an error
+  if (error) {
+    console.log('Supabase error:', error.message);
+  } else {
+    console.log('Supabase connected!', data);
+  }
+}
+
+
+add to index code: 
+// Imports React's useEffect hook
+import { useEffect } from 'react';
+
+// Imports our Supabase test function
+import { testSupabaseConnection } from '../lib/supabase';
+
+
+## Next step — Set up access to the photos
+Your food-photos bucket is private, which is good for security.
+
+We'll eventually use Supabase Authentication so each user can access only their own photos. For now, we can test using a secure backend function.
+
+created code in typescript in supabase names list-photos:
+Receives a request from your mobile app.
+Checks whether the user is signed in.
+Requests photos from your private food-photos bucket.
+Returns the filenames as JSON.
+
+
+
+## added in code to supabase.ts 
+loginUser() — A reusable function for logging in.
+email: string — The email must be text.
+await — Waits for Supabase to respond.
+signInWithPassword() — Checks the email and password against your Supabase user account.
+return true/false — Tells the app whether login succeeded.
+
+updated supabase:
+AsyncStorage saves the session on your phone.
+persistSession: true allows Supabase to restore that session.
+autoRefreshToken: true keeps the session valid by refreshing tokens.
+AppState manages token refreshing when you switch between apps.
+
+
+
+
+
+## Update — 11 November 2026: Supabase Authentication & Photo API
+
+### What I built
+- **User authentication:** Added Supabase email/password login to the Expo app, with persistent sessions using AsyncStorage.
+- **Private photo storage:** Created a user-specific folder in the `food-photos` bucket using the authenticated user's UID.
+- **Row Level Security (RLS):** Added a Storage SELECT policy so users can only access photos in their own folder.
+- **Edge Function (`list-photos`):** Created a secure API that verifies the user's JWT and retrieves their photos.
+- **Signed URLs:** Updated the API to generate temporary image links valid for 1 hour, without making the bucket public.
+- **Photo gallery:** Added code to fetch and display photos in the Expo app using `Image` and `ScrollView`.
+- **Expo SDK:** Upgraded dependencies and resolved the Expo Go SDK compatibility issue.
+
+### What I learnt
+- **JWT:** A token used to verify a logged-in user's identity.
+- **RLS:** Database/storage rules that restrict which files users can access.
+- **Edge Functions:** Server-side TypeScript functions that act as APIs.
+- **Signed URLs:** Temporary links for accessing private files.
+- **React state (`useState`):** Stores data and updates the interface when it changes.
+- **AsyncStorage:** Keeps users logged in after restarting the app.
+- **`Promise.all()`:** Runs multiple asynchronous operations and waits for all results.
+
+### Current progress
+ESP32 → Supabase Storage → Authenticated Edge Function → Signed URLs → Expo App
+
+**Verified:** All 3 ESP32 photos are returned successfully with signed URLs.
+
+**Next:** Confirm photos display in the app, then integrate AI calorie and protein estimation.
