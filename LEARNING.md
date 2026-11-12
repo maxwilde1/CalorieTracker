@@ -962,3 +962,164 @@ ESP32 → Supabase Storage → Authenticated Edge Function → Signed URLs → E
 **Verified:** All 3 ESP32 photos are returned successfully with signed URLs.
 
 **Next:** Confirm photos display in the app, then integrate AI calorie and protein estimation.
+
+
+
+
+## Update — 12 November 2026: OpenAI Vision Integration
+
+### What I built
+- **OpenAI API:** Created an API key and stored it securely in Supabase Edge Function Secrets.
+- **`analyse-photo` Edge Function:** Built a server-side API that retrieves private food photos and sends them to OpenAI.
+- **GPT-4.1 mini:** Integrated a vision-capable AI model to estimate calories and protein from photographs.
+- **Image processing:** Converted JPEG images into Base64 so they can be sent to the OpenAI API.
+- **AI prompt:** Added system and user messages instructing the model to identify food and return structured JSON.
+- **Mobile integration:** Added an `analysePhoto()` function in `supabase.ts` to call the Edge Function.
+- **App interface:** Added an Analyse Photo button underneath each image, with loading states and nutrition results.
+- **Testing:** Successfully analysed food photographs and displayed AI-generated estimates in the iPhone app.
+
+### What I learnt
+- **API keys:** Secret credentials used to authenticate requests to external services.
+- **Environment variables:** Securely store API keys on the server using `Deno.env.get()`.
+- **Base64:** Converts binary image data into text that can be included in an API request.
+- **HTTP POST:** Sends information to a server, such as the filename of a photo to analyse.
+- **System prompts:** Instructions defining how the AI should behave and format its response.
+- **JSON responses:** Structured data that the app can read and display.
+- **Async/await:** Handles asynchronous operations such as downloading photos and waiting for AI responses.
+- **React state:** Stores AI results temporarily and updates the interface automatically.
+
+### Current architecture
+
+ESP32-CAM → Supabase Storage → `analyse-photo` Edge Function → OpenAI API → Expo iPhone App
+
+### Current progress
+- [x] Capture food photos using ESP32-CAM
+- [x] Upload photos to Supabase
+- [x] Authenticate users securely
+- [x] Display private photos in the iPhone app
+- [x] Analyse food photographs using OpenAI
+- [x] Display estimated calories and protein
+- [ ] Save nutrition results permanently in Supabase
+- [ ] Build daily calorie and protein totals
+- [ ] Automatically analyse new ESP32 uploads
+
+### Next step
+Create a `meals` PostgreSQL table in Supabase with Row Level Security (RLS) to save AI results permanently and associate them with individual users.
+
+**Important:** AI nutrition estimates are approximate, especially when portion sizes or ingredients are not clearly visible.
+
+
+
+
+
+CalorieTracker — Learning Update (12 November 2026)
+1. Saving AI analyses in Supabase PostgreSQL
+Previously, OpenAI's nutrition estimate only existed in React state. That meant it disappeared when the app restarted. We now store meals permanently in the public.meals PostgreSQL table.
+
+Each record contains a unique id, the signed-in user's user_id, photo_filename, food_name, calories, protein_g, optional notes, created_at, and eaten_at.
+
+Key idea: React state is temporary app memory; PostgreSQL persists data across sessions. Supabase Row Level Security (RLS) limits users to their own records.
+saveMeal() and getSavedMeals()
+- saveMeal(filename, analysis) gets the current user using supabase.auth.getUser(), then saves the AI result to meals.
+- getSavedMeals() reads the user's saved records, ordered newest first.
+- On login, loadSavedMeals() converts database rows into an object keyed by photo filename so the gallery can display previous results.
+- PostgreSQL NUMERIC values can arrive as strings, so Number(meal.calories) and Number(meal.protein_g) make calculations reliable.
+2. Preventing duplicate meals with UPSERT
+We added a unique database constraint on (user_id, photo_filename). The combination identifies one meal record per photo per user.
+const { error } = await supabase
+  .from('meals')
+  .upsert(
+    {
+      user_id: user.id,
+      photo_filename: filename,
+      food_name: analysis.food_name,
+      calories: analysis.calories,
+      protein_g: analysis.protein_g,
+      notes: analysis.notes,
+    },
+    { onConflict: 'user_id,photo_filename' }
+  );
+- insert() always attempts a new row.
+- upsert() inserts a row if it doesn't exist, or updates the matching row if it does.
+- onConflict specifies which unique columns determine a match.
+- Re-analysing the same photo should update the existing meal rather than double-count it.
+- You can check by comparing the table's row count and the record's id before and after re-analysis.
+3. Calculating daily calories and protein
+We added getDailyTotals(date = new Date()) in mobile/src/lib/supabase.ts.
+
+It creates a local start-of-day timestamp and the start of the next day, queries meals within that interval, then sums the nutrition values.
+const { data, error } = await supabase
+  .from('meals')
+  .select('calories, protein_g')
+  .gte('eaten_at', start.toISOString())
+  .lt('eaten_at', end.toISOString());
+
+const totals = (data ?? []).reduce(
+  (total, meal) => ({
+    calories: total.calories + Number(meal.calories),
+    protein_g: total.protein_g + Number(meal.protein_g),
+  }),
+  { calories: 0, protein_g: 0 }
+);
+New concepts:
+- .gte() means greater than or equal to; .lt() means less than. Together they select one day without including midnight of the next day.
+- toISOString() converts a JavaScript date to a standard UTC timestamp for the database query. The day boundaries are calculated in the device's local timezone first.
+- .reduce() processes an array and accumulates a result, here the sum of calories and protein.
+- React useState() stores the displayed totals. refreshDailyTotals() retrieves fresh totals after login and after a meal is saved.
+The home screen now displays Today's Calories and Today's Protein above the photo gallery. This feature was tested successfully.
+4. created_at versus eaten_at
+We added an eaten_at TIMESTAMPTZ column to the meals table. Existing meals were backfilled from created_at, and new records default to NOW().
+- created_at: when the database record was first created.
+- eaten_at: intended to represent when the food was eaten.
+- TIMESTAMPTZ: a PostgreSQL timestamp with timezone-aware handling.
+- DEFAULT NOW(): Supabase automatically fills in the current database time when a new meal is inserted without an explicit value.
+Important limitation: Supabase cannot yet know the real eating time. Currently eaten_at generally reflects the time the meal was saved (or the original created_at for older records), not necessarily when the photo was taken or the food was eaten. Re-analysis via UPSERT should preserve the existing eaten_at because the update payload does not overwrite it.
+
+Planned improvement: Have the ESP32 record the photo capture timestamp, use it as the default eaten_at, and allow manual corrections in the app. This assumes food is photographed close to eating time.
+5. Retrieving meals for the daily food diary
+We added getMealsByDate(date = new Date()), which filters public.meals by eaten_at between the selected day's start and the next day's start.
+const { data, error } = await supabase
+  .from('meals')
+  .select('*')
+  .gte('eaten_at', start.toISOString())
+  .lt('eaten_at', end.toISOString())
+  .order('eaten_at', { ascending: false });
+- .select('*') retrieves all columns.
+- .order('eaten_at', { ascending: false }) puts the most recent meal first.
+- getDailyTotals() returns aggregate numbers; getMealsByDate() returns the individual meal records.
+The new diary UI in mobile/src/app/index.tsx uses a SavedMeal TypeScript type and todayMeals React state. refreshFoodDiary() fetches the meals, and .map() renders a card for each meal containing its name, calories, protein and eating time.
+{todayMeals.map((meal) => (
+  <View key={meal.id}>
+    <Text>{meal.food_name}</Text>
+    <Text>{Math.round(Number(meal.calories))} kcal</Text>
+    <Text>{Math.round(Number(meal.protein_g))} g protein</Text>
+    <Text>
+      {new Date(meal.eaten_at).toLocaleTimeString('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+      })}
+    </Text>
+  </View>
+))}
+New concepts:
+- A TypeScript type describes the shape of a database row.
+- .map() transforms an array into a list of React components.
+- key={meal.id} gives each rendered row a stable identity.
+- toLocaleTimeString('en-GB', ...) displays the stored timestamp as a readable local time.
+- useEffect(..., [loggedIn]) loads saved data when login state changes.
+- After a successful save, both refreshDailyTotals() and refreshFoodDiary() should run so the screen stays current.
+- On logout, private diary state should be cleared alongside photos and analyses.
+6. Current project flow
+1. ESP32-CAM captures a food photo and uploads it to private Supabase Storage.
+2. The authenticated app requests photos using the list-photos Edge Function and displays signed image URLs.
+3. The user taps Analyse Photo.
+4. The analyse-photo Edge Function uses OpenAI Vision to estimate food name, calories, protein and notes.
+5. saveMeal() UPSERTs the estimate into PostgreSQL.
+6. The app refreshes today's calorie/protein totals and the food diary.
+7. Saved analyses can be reloaded after restarting the app.
+7. Progress and next tasks
+Confirmed working: authentication, secure photo listing, OpenAI analysis, persistent meal saving, duplicate protection and daily calorie/protein totals.
+
+Implemented; test on iPhone: today's food diary (the diary UI was just added, but its on-device result has not yet been confirmed).
+
+Future tasks: ESP32 capture timestamps and editable meal dates; choosing past dates in the diary; editing/deleting meals; calorie/protein targets; handling loading and database errors clearly; and improving the app layout.

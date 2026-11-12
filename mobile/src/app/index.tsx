@@ -11,14 +11,18 @@ import {
   ScrollView,
 } from 'react-native';
 
-// Imports our Supabase login and photo functions
+// Import our Supabase functions
 import {
   loginUser,
   supabase,
   analysePhoto,
+  saveMeal,
+  getSavedMeals,
+  getDailyTotals,
+  getMealsByDate,
 } from '../lib/supabase';
 
-// Describes the information returned for each photo
+// Describes each photo returned by Supabase
 type Photo = {
   name: string;
   url: string;
@@ -32,19 +36,28 @@ type PhotoAnalysis = {
   notes: string;
 };
 
+// Describes a saved meal in our food diary
+type SavedMeal = {
+  id: string;
+  food_name: string;
+  calories: number;
+  protein_g: number;
+  eaten_at: string;
+};
+
 export default function HomeScreen() {
 
-  // Stores what the user types into the login boxes
+  // --------------------------------------------------
+  // REACT STATE
+  // --------------------------------------------------
+
+  // Stores the login details
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  // Tracks whether the app is logging in
+  // Tracks login status
   const [loading, setLoading] = useState(false);
-
-  // Tracks whether the user is logged in
   const [loggedIn, setLoggedIn] = useState(false);
-
-  // Tracks whether we've checked for a saved session
   const [checkingSession, setCheckingSession] = useState(true);
 
   // Stores the photos returned by Supabase
@@ -53,7 +66,7 @@ export default function HomeScreen() {
   // Tracks whether photos are loading
   const [loadingPhotos, setLoadingPhotos] = useState(false);
 
-  // Stores AI results using each photo's filename as its key
+  // Stores AI results for each photo
   const [analyses, setAnalyses] = useState<
     Record<string, PhotoAnalysis>
   >({});
@@ -61,6 +74,15 @@ export default function HomeScreen() {
   // Tracks which photo is currently being analysed
   const [analysingPhoto, setAnalysingPhoto] =
     useState<string | null>(null);
+
+  // NEW: Stores today's calorie and protein totals
+  const [dailyTotals, setDailyTotals] = useState({
+    calories: 0,
+    protein_g: 0,
+  });
+
+  // Stores today's food diary entries
+  const [todayMeals, setTodayMeals] = useState<SavedMeal[]>([]);
 
 
   // --------------------------------------------------
@@ -78,26 +100,28 @@ export default function HomeScreen() {
         console.log('Session error:', error.message);
       }
 
-      // Updates login status
       setLoggedIn(!!data.session);
-
-      // Finished checking the session
       setCheckingSession(false);
     }
 
     checkSession();
 
-    // Listens for login/logout changes
+    // Listens for login and logout changes
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
 
       setLoggedIn(!!session);
 
-      // Clears private data when the user logs out
+      // Clears private information when logged out
       if (!session) {
         setPhotos([]);
         setAnalyses({});
+        setTodayMeals([]);
+        setDailyTotals({
+          calories: 0,
+          protein_g: 0,
+        });
       }
     });
 
@@ -107,6 +131,28 @@ export default function HomeScreen() {
     };
 
   }, []);
+
+
+  // --------------------------------------------------
+  // LOAD SAVED DATA AFTER LOGIN
+  // --------------------------------------------------
+
+  useEffect(() => {
+
+    // Only load data when the user is logged in
+    if (loggedIn) {
+
+      // Retrieves previously saved AI analyses
+      loadSavedMeals();
+
+      // NEW: Retrieves today's calorie and protein totals
+      refreshDailyTotals();
+
+      // Loads today's food diary
+      refreshFoodDiary();
+    }
+
+  }, [loggedIn]);
 
 
   // --------------------------------------------------
@@ -142,7 +188,10 @@ export default function HomeScreen() {
 
     } catch {
 
-      Alert.alert('Error', 'Something went wrong during login.');
+      Alert.alert(
+        'Error',
+        'Something went wrong during login.'
+      );
 
     } finally {
 
@@ -202,7 +251,79 @@ export default function HomeScreen() {
 
 
   // --------------------------------------------------
-  // ANALYSE A FOOD PHOTO USING OPENAI
+  // LOAD SAVED MEALS
+  // --------------------------------------------------
+
+  async function loadSavedMeals() {
+
+    // Retrieves previously saved meals from PostgreSQL
+    const meals = await getSavedMeals();
+
+    // Links each photo filename to its saved analysis
+    const savedAnalyses: Record<string, PhotoAnalysis> = {};
+
+    // Meals are returned newest first
+    for (const meal of meals) {
+
+      // Keeps the newest saved result for each photo
+      if (!savedAnalyses[meal.photo_filename]) {
+
+        savedAnalyses[meal.photo_filename] = {
+          food_name: meal.food_name,
+          calories: Number(meal.calories),
+          protein_g: Number(meal.protein_g),
+          notes: meal.notes ?? '',
+        };
+      }
+    }
+
+    // Displays previously saved results
+    setAnalyses(savedAnalyses);
+  }
+
+
+  // --------------------------------------------------
+  // NEW: REFRESH DAILY NUTRITION TOTALS
+  // --------------------------------------------------
+
+  async function refreshDailyTotals() {
+
+    // Calls the function in supabase.ts
+    const totals = await getDailyTotals();
+
+    // Updates React state if the request succeeds
+    if (totals) {
+
+      setDailyTotals({
+        calories: totals.calories,
+        protein_g: totals.protein_g,
+      });
+    }
+  }
+
+
+  // --------------------------------------------------
+  // REFRESH TODAY'S FOOD DIARY
+  // --------------------------------------------------
+
+  async function refreshFoodDiary() {
+
+    // Gets meals with an eaten_at timestamp from today
+    const meals = await getMealsByDate();
+
+    // Convert Supabase numeric values into JavaScript numbers
+    setTodayMeals(meals.map((meal) => ({
+      id: meal.id,
+      food_name: meal.food_name,
+      calories: Number(meal.calories),
+      protein_g: Number(meal.protein_g),
+      eaten_at: meal.eaten_at,
+    })));
+  }
+
+
+  // --------------------------------------------------
+  // ANALYSE PHOTO AND SAVE MEAL
   // --------------------------------------------------
 
   async function handleAnalysePhoto(filename: string) {
@@ -210,27 +331,48 @@ export default function HomeScreen() {
     // Prevents multiple AI requests at the same time
     if (analysingPhoto !== null) return;
 
-    // Remembers which photo is being analysed
     setAnalysingPhoto(filename);
 
     try {
 
-      // Calls analyse-photo through our Supabase helper
+      // STEP 1: Ask OpenAI to analyse the photo
       const result = await analysePhoto(filename);
 
-      if (result) {
+      if (!result) {
 
-        // Stores the AI result against this photo
-        setAnalyses((previous) => ({
-          ...previous,
-          [filename]: result,
-        }));
+        Alert.alert(
+          'Analysis failed',
+          'Could not analyse this photo.'
+        );
+
+        return;
+      }
+
+      // STEP 2: Display the AI result
+      setAnalyses((previous) => ({
+        ...previous,
+        [filename]: result,
+      }));
+
+      // STEP 3: Save or update the meal in PostgreSQL
+      const saved = await saveMeal(filename, result);
+
+      if (saved) {
+
+        // NEW: Recalculate totals after saving the meal
+        await refreshDailyTotals();
+        await refreshFoodDiary();
+
+        Alert.alert(
+          'Meal saved!',
+          'Your calorie and protein estimates are saved.'
+        );
 
       } else {
 
         Alert.alert(
-          'Analysis failed',
-          'Could not analyse this photo. Please try again.'
+          'Save failed',
+          'Analysis worked, but the meal was not saved.'
         );
       }
 
@@ -240,12 +382,11 @@ export default function HomeScreen() {
 
       Alert.alert(
         'Error',
-        'Something went wrong analysing the photo.'
+        'Something went wrong.'
       );
 
     } finally {
 
-      // Re-enables the Analyse Photo buttons
       setAnalysingPhoto(null);
     }
   }
@@ -297,10 +438,134 @@ export default function HomeScreen() {
           CalorieTracker
         </Text>
 
-        <Text style={{ marginBottom: 20 }}>
+        <Text style={{ marginBottom: 12 }}>
           Welcome back! You're logged in.
         </Text>
 
+
+        {/* ------------------------------------------ */}
+        {/* NEW: TODAY'S CALORIE AND PROTEIN TOTALS */}
+        {/* ------------------------------------------ */}
+
+        <View
+          style={{
+            flexDirection: 'row',
+            marginBottom: 20,
+            gap: 12,
+          }}
+        >
+
+          {/* Calories box */}
+          <View
+            style={{
+              flex: 1,
+              padding: 16,
+              borderWidth: 1,
+              borderColor: '#888888',
+              borderRadius: 12,
+            }}
+          >
+
+            <Text style={{ fontSize: 13 }}>
+              Today's Calories
+            </Text>
+
+            <Text
+              style={{
+                fontSize: 24,
+                fontWeight: 'bold',
+                marginTop: 6,
+              }}
+            >
+              {Math.round(dailyTotals.calories)} kcal
+            </Text>
+
+          </View>
+
+
+          {/* Protein box */}
+          <View
+            style={{
+              flex: 1,
+              padding: 16,
+              borderWidth: 1,
+              borderColor: '#888888',
+              borderRadius: 12,
+            }}
+          >
+
+            <Text style={{ fontSize: 13 }}>
+              Today's Protein
+            </Text>
+
+            <Text
+              style={{
+                fontSize: 24,
+                fontWeight: 'bold',
+                marginTop: 6,
+              }}
+            >
+              {Math.round(dailyTotals.protein_g)} g
+            </Text>
+
+          </View>
+
+        </View>
+
+
+        {/* Today's food diary */}
+        <Text
+          style={{
+            fontSize: 20,
+            fontWeight: 'bold',
+            marginBottom: 12,
+          }}
+        >
+          Today's Food Diary
+        </Text>
+
+        {todayMeals.length === 0 ? (
+          <Text style={{ marginBottom: 20 }}>
+            No meals recorded today.
+          </Text>
+        ) : (
+          <ScrollView
+            style={{ maxHeight: 240, marginBottom: 20 }}
+            nestedScrollEnabled
+          >
+            {todayMeals.map((meal) => (
+              <View
+                key={meal.id}
+                style={{
+                  padding: 12,
+                  borderWidth: 1,
+                  borderColor: '#888888',
+                  borderRadius: 10,
+                  marginBottom: 8,
+                }}
+              >
+                {/* Meal name */}
+                <Text style={{ fontSize: 16, fontWeight: 'bold' }}>
+                  {meal.food_name}
+                </Text>
+
+                {/* Calories and protein */}
+                <Text style={{ marginTop: 4 }}>
+                  🔥 {Math.round(meal.calories)} kcal{'  '}
+                  💪 {Math.round(meal.protein_g)} g protein
+                </Text>
+
+                {/* Time the meal was eaten */}
+                <Text style={{ marginTop: 4, opacity: 0.7 }}>
+                  {new Date(meal.eaten_at).toLocaleTimeString('en-GB', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </Text>
+              </View>
+            ))}
+          </ScrollView>
+        )}
 
         {/* Button to retrieve photos from Supabase */}
         <Button
@@ -314,13 +579,16 @@ export default function HomeScreen() {
         />
 
 
-        {/* Scrollable photo gallery */}
+        {/* ------------------------------------------ */}
+        {/* PHOTO GALLERY */}
+        {/* ------------------------------------------ */}
+
         <ScrollView
           style={{ marginTop: 20 }}
           contentContainerStyle={{ paddingBottom: 40 }}
         >
 
-          {/* Creates one section for every photo */}
+          {/* Creates one section for each photo */}
           {photos.map((photo) => (
 
             <View
@@ -343,7 +611,7 @@ export default function HomeScreen() {
               />
 
 
-              {/* Displays the photo filename */}
+              {/* Displays the filename */}
               <Text
                 numberOfLines={1}
                 style={{
@@ -355,7 +623,7 @@ export default function HomeScreen() {
               </Text>
 
 
-              {/* Button to send this photo to OpenAI */}
+              {/* Button to analyse the photo using OpenAI */}
               <Button
                 title={
                   analysingPhoto === photo.name
@@ -369,7 +637,7 @@ export default function HomeScreen() {
               />
 
 
-              {/* Only displays results after successful analysis */}
+              {/* Displays previously saved or new AI results */}
               {analyses[photo.name] && (
 
                 <View
@@ -382,7 +650,7 @@ export default function HomeScreen() {
                   }}
                 >
 
-                  {/* Food identified by AI */}
+                  {/* Food name */}
                   <Text
                     style={{
                       fontSize: 18,
@@ -416,7 +684,7 @@ export default function HomeScreen() {
                   </Text>
 
 
-                  {/* AI explanation and uncertainty */}
+                  {/* AI notes */}
                   <Text
                     style={{
                       fontSize: 13,

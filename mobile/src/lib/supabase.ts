@@ -140,3 +140,163 @@ export async function analysePhoto(filename: string) {
   // Returns the AI's nutrition estimate
   return data?.analysis ?? null;
 }
+
+
+
+
+// Saves an AI-analysed meal to our Supabase database
+export async function saveMeal(
+  filename: string,
+  analysis: {
+    food_name: string;
+    calories: number;
+    protein_g: number;
+    notes: string;
+  }
+) {
+
+  // Gets the currently authenticated user
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot save meal: user not logged in');
+    return false;
+  }
+
+
+// Saves a new meal or updates an existing one
+const { error } = await supabase
+  .from('meals')
+  .upsert( //=update+insert
+    {
+      user_id: user.id,
+      photo_filename: filename,
+      food_name: analysis.food_name,
+      calories: analysis.calories,
+      protein_g: analysis.protein_g,
+      notes: analysis.notes,
+    },
+    {
+      // These columns uniquely identify a meal's photo
+      onConflict: 'user_id,photo_filename',
+    }
+  );
+
+
+  // Checks whether the database accepted the meal
+  if (error) {
+    console.log('Save meal error:', error.message);
+    return false;
+  }
+
+  console.log('Meal saved successfully!');
+  return true;
+}
+
+
+
+
+
+
+
+
+
+
+// Retrieves previously saved meals for the logged-in user
+export async function getSavedMeals() {
+
+  // Gets the current authenticated user
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot load meals: user not logged in');
+    return [];
+  }
+
+  // Retrieves this user's meals, newest first
+  const { data, error } = await supabase
+    .from('meals')
+    .select('*')
+    .eq('user_id', user.id)
+    .order('created_at', { ascending: false });
+
+  if (error) {
+    console.log('Load meals error:', error.message);
+    return [];
+  }
+
+  return data ?? [];
+}
+
+
+
+
+
+
+ // Calculates calories and protein for a selected day
+export async function getDailyTotals(date: Date = new Date()) {
+
+  // Start of the selected day (local time)
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+
+  // Start of the following day
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+
+  // Get meals eaten during the selected day
+  const { data, error } = await supabase
+    .from('meals')
+    .select('calories, protein_g')
+    .gte('eaten_at', start.toISOString())
+    .lt('eaten_at', end.toISOString());
+
+  if (error) {
+    console.log('Daily totals error:', error.message);
+    return null;
+  }
+
+  // Add together the calories and protein
+  const totals = (data ?? []).reduce(
+    (total, meal) => ({
+      calories: total.calories + Number(meal.calories),
+      protein_g: total.protein_g + Number(meal.protein_g),
+    }),
+    { calories: 0, protein_g: 0 }
+  );
+
+  return totals;
+}
+
+
+
+
+
+// Retrieves meals eaten on a particular day
+export async function getMealsByDate(date: Date = new Date()) {
+
+  // Find the start of the selected day
+  const start = new Date(date);
+  start.setHours(0, 0, 0, 0);
+
+  // Find the start of the following day
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+
+  // Retrieve meals for this day, newest first
+  const { data, error } = await supabase
+    .from('meals')
+    .select('*')
+    .gte('eaten_at', start.toISOString())
+    .lt('eaten_at', end.toISOString())
+    .order('eaten_at', { ascending: false });
+
+  if (error) {
+    console.log('Food diary error:', error.message);
+    return [];
+  }
+
+  return data ?? [];
+}
