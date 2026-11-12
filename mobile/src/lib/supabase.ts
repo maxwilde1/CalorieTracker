@@ -110,3 +110,33 @@ console.log(
   data?.photos?.map((photo: { name: string }) => photo.name)
 );
 }
+
+
+
+
+
+
+
+
+
+// Sends a food photo to our AI analysis Edge Function
+export async function analysePhoto(filename: string) {
+
+  // Calls the Supabase function using our logged-in session
+  const { data, error } = await supabase.functions.invoke(
+    'analyse-photo',
+    {
+      method: 'POST',
+      body: { filename },
+    }
+  );
+
+  // Handles errors from Supabase
+  if (error) {
+    console.log('Photo analysis failed:', error.message);
+    return null;
+  }
+
+  // Returns the AI's nutrition estimate
+  return data?.analysis ?? null;
+}
