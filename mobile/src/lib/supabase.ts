@@ -300,3 +300,100 @@ export async function getMealsByDate(date: Date = new Date()) {
 
   return data ?? [];
 }
+
+
+// --------------------------------------------------
+// DELETE A MEAL
+// --------------------------------------------------
+
+// Deletes one meal from the database, using its unique id.
+// Returns true if a row was really deleted, otherwise false.
+export async function deleteMeal(id: string) {
+
+  // .select() at the end asks Supabase to send back the rows it deleted.
+  // We need that because Row Level Security can block a delete WITHOUT
+  // giving an error - it just deletes zero rows.
+  const { data, error } = await supabase
+    .from('meals')
+    .delete()
+    .eq('id', id)
+    .select('id');
+
+  // The database reported a problem
+  if (error) {
+    console.log('Delete meal error:', error.message);
+    return false;
+  }
+
+  // No error, but nothing was deleted (most likely a missing
+  // DELETE policy in Supabase, or the meal no longer exists)
+  if (!data || data.length === 0) {
+    console.log('Delete meal: no rows deleted (check the delete policy)');
+    return false;
+  }
+
+  console.log('Meal deleted successfully!');
+  return true;
+}
+
+
+// --------------------------------------------------
+// EDIT A MEAL
+// --------------------------------------------------
+
+// Changes the name, calories and protein of one meal (found by its id),
+// and optionally the time it was eaten.
+// Returns true if a row was really updated, otherwise false.
+export async function updateMeal(
+  id: string,
+  changes: {
+    food_name: string;
+    calories: number;
+    protein_g: number;
+    // Optional: a timestamp text such as '2026-12-07T13:30:00.000Z'.
+    // The ? means "this may be left out".
+    eaten_at?: string;
+  }
+) {
+
+  // We only send the fields being changed, so the other columns
+  // (photo_filename, notes ...) stay exactly as they were.
+  const fields: {
+    food_name: string;
+    calories: number;
+    protein_g: number;
+    eaten_at?: string;
+  } = {
+    food_name: changes.food_name,
+    calories: changes.calories,
+    protein_g: changes.protein_g,
+  };
+
+  // eaten_at is only included when a new time was given,
+  // so an unchanged time is never touched.
+  if (changes.eaten_at) {
+    fields.eaten_at = changes.eaten_at;
+  }
+
+  // .select('id') returns the updated rows, so we can tell whether
+  // anything really changed (Row Level Security can block an update
+  // without raising an error, just like a delete).
+  const { data, error } = await supabase
+    .from('meals')
+    .update(fields)
+    .eq('id', id)
+    .select('id');
+
+  if (error) {
+    console.log('Update meal error:', error.message);
+    return false;
+  }
+
+  if (!data || data.length === 0) {
+    console.log('Update meal: no rows updated (check the update policy)');
+    return false;
+  }
+
+  console.log('Meal updated successfully!');
+  return true;
+}

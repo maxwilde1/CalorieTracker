@@ -1,15 +1,23 @@
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 
 import {
   View,
-  Text,
+  Text as RNText,   // React Native's own Text, renamed so we can wrap it below
   TextInput,
   Button,
   Alert,
   Image,
   ScrollView,
+  useColorScheme,
+  type TextProps,
 } from 'react-native';
+
+// The app's light and dark colour palette
+import { Colors } from '@/constants/theme';
+
+// The native date and time picker (installed with expo install)
+import DateTimePicker from '@react-native-community/datetimepicker';
 
 // Import our Supabase functions
 import {
@@ -20,6 +28,8 @@ import {
   getSavedMeals,
   getDailyTotals,
   getMealsByDate,
+  deleteMeal,
+  updateMeal,
 } from '../lib/supabase';
 
 // Describes each photo returned by Supabase
@@ -45,11 +55,70 @@ type SavedMeal = {
   eaten_at: string;
 };
 
+// --------------------------------------------------
+// DATE HELPERS (used by the diary's date navigation)
+// --------------------------------------------------
+
+// True when two Dates fall on the same calendar day (local time).
+// We compare year, month and day separately so the time of day is ignored.
+function isSameDay(a: Date, b: Date) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+// Turns a Date into a friendly label: "Today", "Yesterday" or e.g. "Tue 1 Dec".
+function formatDayLabel(date: Date) {
+  const today = new Date();
+
+  // Build "yesterday" by moving today back by one day
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+
+  if (isSameDay(date, today)) return 'Today';
+  if (isSameDay(date, yesterday)) return 'Yesterday';
+
+  // Only show the year when the date is not in the current year
+  return date.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    ...(date.getFullYear() !== today.getFullYear() && { year: 'numeric' }),
+  });
+}
+
+// --------------------------------------------------
+// LIGHT / DARK MODE COLOURS
+// --------------------------------------------------
+
+// Returns the colours for the phone's current mode (light or dark).
+// useColorScheme() gives 'dark', 'light' or null, so anything that
+// is not 'dark' falls back to the light colours.
+function useThemeColors() {
+  const scheme = useColorScheme();
+  return Colors[scheme === 'dark' ? 'dark' : 'light'];
+}
+
+// Our own Text component. It works exactly like React Native's Text,
+// but always uses the right text colour: white in dark mode and black
+// in light mode. Every <Text> in this file now uses this version.
+// Our style comes first in the list, so a style passed in by the caller
+// can still override it.
+function Text({ style, ...props }: TextProps) {
+  const colors = useThemeColors();
+  return <RNText style={[{ color: colors.text }, style]} {...props} />;
+}
+
 export default function HomeScreen() {
 
   // --------------------------------------------------
   // REACT STATE
   // --------------------------------------------------
+
+  // Colours for the current light or dark mode
+  const colors = useThemeColors();
 
   // Stores the login details
   const [email, setEmail] = useState('');
@@ -81,8 +150,44 @@ export default function HomeScreen() {
     protein_g: 0,
   });
 
-  // Stores today's food diary entries
+  // Stores the food diary entries for the selected day
+  // (the name todayMeals is kept, but it now holds whichever day is selected)
   const [todayMeals, setTodayMeals] = useState<SavedMeal[]>([]);
+
+  // NEW: Which day the diary and totals are showing (starts as today)
+  const [selectedDate, setSelectedDate] = useState(new Date());
+
+  // NEW: A "ref" stores a value that can change without re-drawing the screen.
+  // We use it to remember which day is currently selected, so a slow
+  // response for an old day can be ignored (see the refresh functions).
+  const selectedDateRef = useRef(selectedDate);
+
+  // NEW: The id of the meal currently being deleted (null = none).
+  // Used to stop the Delete button being pressed twice.
+  const [deletingMealId, setDeletingMealId] = useState<string | null>(null);
+
+  // NEW: Editing a meal.
+  // editingMealId is the meal whose card is open for editing (null = none).
+  // The text boxes always hold TEXT, so the three values are strings
+  // here and are converted to numbers when we save.
+  const [editingMealId, setEditingMealId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editCalories, setEditCalories] = useState('');
+  const [editProtein, setEditProtein] = useState('');
+
+  // NEW: The date and time being edited (a real Date, not text)
+  const [editEatenAt, setEditEatenAt] = useState(new Date());
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  // Look of the edit text boxes (uses the light/dark text colour)
+  const editInputStyle = {
+    borderWidth: 1,
+    borderColor: '#888888',
+    borderRadius: 6,
+    padding: 8,
+    marginTop: 4,
+    color: colors.text,
+  };
 
 
   // --------------------------------------------------
@@ -118,6 +223,8 @@ export default function HomeScreen() {
         setPhotos([]);
         setAnalyses({});
         setTodayMeals([]);
+        setSelectedDate(new Date());
+        setEditingMealId(null);
         setDailyTotals({
           calories: 0,
           protein_g: 0,
@@ -144,15 +251,49 @@ export default function HomeScreen() {
 
       // Retrieves previously saved AI analyses
       loadSavedMeals();
-
-      // NEW: Retrieves today's calorie and protein totals
-      refreshDailyTotals();
-
-      // Loads today's food diary
-      refreshFoodDiary();
     }
 
   }, [loggedIn]);
+
+
+  // --------------------------------------------------
+  // NEW: RELOAD TOTALS AND DIARY WHEN THE DAY CHANGES
+  // --------------------------------------------------
+
+  // The [loggedIn, selectedDate] list at the end means: "run this code
+  // after login, and again every time selectedDate changes".
+  useEffect(() => {
+
+    if (loggedIn) {
+
+      // Remember which day we are now showing
+      selectedDateRef.current = selectedDate;
+
+      refreshDailyTotals(selectedDate);
+      refreshFoodDiary(selectedDate);
+    }
+
+  }, [loggedIn, selectedDate]);
+
+
+  // --------------------------------------------------
+  // NEW: MOVE THE DIARY BACK OR FORWARD BY WHOLE DAYS
+  // --------------------------------------------------
+
+  // offset is -1 to go back one day, +1 to go forward one day
+  function changeDay(offset: number) {
+
+    const newDate = new Date(selectedDate);
+    newDate.setDate(newDate.getDate() + offset);
+
+    // Never go into the future: there can be no meals there yet
+    if (newDate > new Date()) return;
+
+    // Close any open edit: its card is about to leave the screen
+    cancelEditing();
+
+    setSelectedDate(newDate);
+  }
 
 
   // --------------------------------------------------
@@ -286,10 +427,14 @@ export default function HomeScreen() {
   // NEW: REFRESH DAILY NUTRITION TOTALS
   // --------------------------------------------------
 
-  async function refreshDailyTotals() {
+  // date defaults to the selected day, so existing calls still work
+  async function refreshDailyTotals(date: Date = selectedDate) {
 
     // Calls the function in supabase.ts
-    const totals = await getDailyTotals();
+    const totals = await getDailyTotals(date);
+
+    // If the user moved to another day while we waited, drop this answer
+    if (!isSameDay(date, selectedDateRef.current)) return;
 
     // Updates React state if the request succeeds
     if (totals) {
@@ -306,10 +451,13 @@ export default function HomeScreen() {
   // REFRESH TODAY'S FOOD DIARY
   // --------------------------------------------------
 
-  async function refreshFoodDiary() {
+  async function refreshFoodDiary(date: Date = selectedDate) {
 
-    // Gets meals with an eaten_at timestamp from today
-    const meals = await getMealsByDate();
+    // Gets meals with an eaten_at timestamp on the selected day
+    const meals = await getMealsByDate(date);
+
+    // If the user moved to another day while we waited, drop this answer
+    if (!isSameDay(date, selectedDateRef.current)) return;
 
     // Convert Supabase numeric values into JavaScript numbers
     setTodayMeals(meals.map((meal) => ({
@@ -319,6 +467,174 @@ export default function HomeScreen() {
       protein_g: Number(meal.protein_g),
       eaten_at: meal.eaten_at,
     })));
+  }
+
+
+  // --------------------------------------------------
+  // NEW: EDIT A MEAL IN THE DIARY
+  // --------------------------------------------------
+
+  // Opens the card for editing and fills the boxes with the current values
+  function startEditing(meal: SavedMeal) {
+    setEditingMealId(meal.id);
+    setEditName(meal.food_name);
+    setEditCalories(String(Math.round(meal.calories)));
+    // Protein keeps one decimal place, e.g. 12.5
+    setEditProtein(String(Math.round(meal.protein_g * 10) / 10));
+    // The picker starts on the time the meal currently has
+    setEditEatenAt(new Date(meal.eaten_at));
+  }
+
+  // Closes the edit form without saving anything
+  function cancelEditing() {
+    setEditingMealId(null);
+    setEditName('');
+    setEditCalories('');
+    setEditProtein('');
+  }
+
+  // Checks the typed values, saves them, then refreshes the screen
+  async function handleSaveEdit(meal: SavedMeal) {
+
+    // Prevents saving twice
+    if (savingEdit) return;
+
+    // CHECK 1: the name must not be empty
+    const name = editName.trim();
+    if (name === '') {
+      Alert.alert('Name needed', 'Please enter a name for the meal.');
+      return;
+    }
+
+    // CHECK 2: calories and protein must be numbers of 0 or more.
+    // Number('') is 0, so empty boxes are rejected separately.
+    // Some keyboards type a comma for the decimal point, so swap it for a dot.
+    const caloriesText = editCalories.trim().replace(',', '.');
+    const proteinText = editProtein.trim().replace(',', '.');
+    const calories = Number(caloriesText);
+    const protein = Number(proteinText);
+
+    if (
+      caloriesText === '' || proteinText === '' ||
+      !Number.isFinite(calories) || !Number.isFinite(protein) ||
+      calories < 0 || protein < 0
+    ) {
+      Alert.alert(
+        'Check the numbers',
+        'Calories and protein must be numbers of 0 or more.'
+      );
+      return;
+    }
+
+    // CHECK 3: the meal cannot have been eaten in the future.
+    // One minute of slack covers a picker value set to "right now".
+    if (editEatenAt.getTime() > Date.now() + 60 * 1000) {
+      Alert.alert('Check the time', 'A meal cannot be eaten in the future.');
+      return;
+    }
+
+    // Was the time actually changed? Comparing getTime() (milliseconds)
+    // is the reliable way to compare two Dates.
+    const timeChanged =
+      editEatenAt.getTime() !== new Date(meal.eaten_at).getTime();
+
+    setSavingEdit(true);
+
+    try {
+      const updated = await updateMeal(meal.id, {
+        food_name: name,
+        calories,
+        protein_g: protein,
+        // Only send the time when it was changed
+        ...(timeChanged && { eaten_at: editEatenAt.toISOString() }),
+      });
+
+      if (!updated) {
+        Alert.alert(
+          'Could not save',
+          'Your changes were not saved. If this keeps happening, the database may not allow editing yet.'
+        );
+        return;
+      }
+
+      // Close the form
+      cancelEditing();
+
+      if (timeChanged && !isSameDay(editEatenAt, selectedDate)) {
+
+        // The meal moved to a different day, so show that day instead.
+        // Changing selectedDate makes the effect reload the totals and diary.
+        // We copy the NEW day but keep the current time of day, so the
+        // forward arrow can still reach today.
+        const newDay = new Date();
+        newDay.setFullYear(
+          editEatenAt.getFullYear(),
+          editEatenAt.getMonth(),
+          editEatenAt.getDate()
+        );
+        setSelectedDate(newDay);
+
+      } else {
+
+        // Same day: reload everything that showed this meal
+        await refreshDailyTotals();
+        await refreshFoodDiary();
+      }
+
+      await loadSavedMeals();   // updates the result under the photo too
+
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
+
+  // --------------------------------------------------
+  // NEW: DELETE A MEAL FROM THE DIARY
+  // --------------------------------------------------
+
+  function handleDeleteMeal(meal: SavedMeal) {
+
+    // Ask first, because a deleted meal cannot be brought back
+    Alert.alert(
+      'Delete this meal?',
+      `"${meal.food_name}" (${Math.round(meal.calories)} kcal) will be removed from your diary.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+
+            setDeletingMealId(meal.id);
+
+            try {
+              const deleted = await deleteMeal(meal.id);
+
+              if (!deleted) {
+                Alert.alert(
+                  'Could not delete',
+                  'The meal was not deleted. If this keeps happening, the database may not allow deleting yet.'
+                );
+                return;
+              }
+
+              // Reload everything that showed this meal
+              await refreshDailyTotals();
+              await refreshFoodDiary();
+
+              // Rebuilds the photo gallery results from the database,
+              // so the deleted meal's result disappears there too
+              await loadSavedMeals();
+
+            } finally {
+              // Runs whether the delete worked or not
+              setDeletingMealId(null);
+            }
+          },
+        },
+      ]
+    );
   }
 
 
@@ -444,7 +760,36 @@ export default function HomeScreen() {
 
 
         {/* ------------------------------------------ */}
-        {/* NEW: TODAY'S CALORIE AND PROTEIN TOTALS */}
+        {/* NEW: DATE NAVIGATION  (◀ Today ▶)          */}
+        {/* ------------------------------------------ */}
+
+        <View
+          style={{
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            marginBottom: 12,
+          }}
+        >
+          {/* Go back one day */}
+          <Button title="◀" onPress={() => changeDay(-1)} />
+
+          {/* Shows "Today", "Yesterday" or the date */}
+          <Text style={{ fontSize: 16, fontWeight: 'bold' }}>
+            {formatDayLabel(selectedDate)}
+          </Text>
+
+          {/* Go forward one day (disabled when already on today) */}
+          <Button
+            title="▶"
+            onPress={() => changeDay(1)}
+            disabled={isSameDay(selectedDate, new Date())}
+          />
+        </View>
+
+
+        {/* ------------------------------------------ */}
+        {/* CALORIE AND PROTEIN TOTALS FOR THE DAY     */}
         {/* ------------------------------------------ */}
 
         <View
@@ -467,7 +812,7 @@ export default function HomeScreen() {
           >
 
             <Text style={{ fontSize: 13 }}>
-              Today's Calories
+              {isSameDay(selectedDate, new Date()) ? "Today's Calories" : 'Calories'}
             </Text>
 
             <Text
@@ -495,7 +840,7 @@ export default function HomeScreen() {
           >
 
             <Text style={{ fontSize: 13 }}>
-              Today's Protein
+              {isSameDay(selectedDate, new Date()) ? "Today's Protein" : 'Protein'}
             </Text>
 
             <Text
@@ -513,7 +858,7 @@ export default function HomeScreen() {
         </View>
 
 
-        {/* Today's food diary */}
+        {/* Food diary for the selected day */}
         <Text
           style={{
             fontSize: 20,
@@ -521,12 +866,16 @@ export default function HomeScreen() {
             marginBottom: 12,
           }}
         >
-          Today's Food Diary
+          {isSameDay(selectedDate, new Date())
+            ? "Today's Food Diary"
+            : `Food Diary – ${formatDayLabel(selectedDate)}`}
         </Text>
 
         {todayMeals.length === 0 ? (
           <Text style={{ marginBottom: 20 }}>
-            No meals recorded today.
+            {isSameDay(selectedDate, new Date())
+              ? 'No meals recorded today.'
+              : 'No meals recorded on this day.'}
           </Text>
         ) : (
           <ScrollView
@@ -544,24 +893,140 @@ export default function HomeScreen() {
                   marginBottom: 8,
                 }}
               >
-                {/* Meal name */}
-                <Text style={{ fontSize: 16, fontWeight: 'bold' }}>
-                  {meal.food_name}
-                </Text>
+                {editingMealId === meal.id ? (
 
-                {/* Calories and protein */}
-                <Text style={{ marginTop: 4 }}>
-                  🔥 {Math.round(meal.calories)} kcal{'  '}
-                  💪 {Math.round(meal.protein_g)} g protein
-                </Text>
+                  // ---------- EDIT MODE: text boxes ----------
+                  <View>
 
-                {/* Time the meal was eaten */}
-                <Text style={{ marginTop: 4, opacity: 0.7 }}>
-                  {new Date(meal.eaten_at).toLocaleTimeString('en-GB', {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })}
-                </Text>
+                    <Text style={{ fontSize: 13 }}>Name</Text>
+                    <TextInput
+                      value={editName}
+                      onChangeText={setEditName}
+                      style={editInputStyle}
+                    />
+
+                    {/* Calories and protein side by side */}
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 13 }}>Calories (kcal)</Text>
+                        <TextInput
+                          value={editCalories}
+                          onChangeText={setEditCalories}
+                          keyboardType="decimal-pad"
+                          style={editInputStyle}
+                        />
+                      </View>
+
+                      <View style={{ flex: 1 }}>
+                        <Text style={{ fontSize: 13 }}>Protein (g)</Text>
+                        <TextInput
+                          value={editProtein}
+                          onChangeText={setEditProtein}
+                          keyboardType="decimal-pad"
+                          style={editInputStyle}
+                        />
+                      </View>
+
+                    </View>
+
+                    {/* NEW: When the meal was eaten (native picker) */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        marginTop: 8,
+                      }}
+                    >
+                      <Text style={{ fontSize: 13 }}>When eaten</Text>
+
+                      <DateTimePicker
+                        value={editEatenAt}
+                        mode="datetime"
+                        display="compact"
+                        locale="en-GB"
+                        maximumDate={new Date()}
+                        onChange={(_event, date) => {
+                          // date is undefined if the user cancels
+                          if (date) setEditEatenAt(date);
+                        }}
+                      />
+                    </View>
+
+                    {/* Cancel / Save */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'flex-end',
+                        gap: 8,
+                        marginTop: 8,
+                      }}
+                    >
+                      <Button
+                        title="Cancel"
+                        onPress={cancelEditing}
+                        disabled={savingEdit}
+                      />
+                      <Button
+                        title={savingEdit ? 'Saving...' : 'Save'}
+                        onPress={() => handleSaveEdit(meal)}
+                        disabled={savingEdit}
+                      />
+                    </View>
+
+                  </View>
+
+                ) : (
+
+                  // ---------- NORMAL MODE: the meal as before ----------
+                  <View>
+
+                    {/* Meal name */}
+                    <Text style={{ fontSize: 16, fontWeight: 'bold' }}>
+                      {meal.food_name}
+                    </Text>
+
+                    {/* Calories and protein */}
+                    <Text style={{ marginTop: 4 }}>
+                      🔥 {Math.round(meal.calories)} kcal{'  '}
+                      💪 {Math.round(meal.protein_g)} g protein
+                    </Text>
+
+                    {/* Time the meal was eaten */}
+                    <Text style={{ marginTop: 4, opacity: 0.7 }}>
+                      {new Date(meal.eaten_at).toLocaleTimeString('en-GB', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </Text>
+
+                    {/* NEW: Edit and Delete buttons.
+                        Both are disabled while any edit or delete is in progress. */}
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        justifyContent: 'flex-end',
+                        gap: 8,
+                        marginTop: 4,
+                      }}
+                    >
+                      <Button
+                        title="Edit"
+                        onPress={() => startEditing(meal)}
+                        disabled={deletingMealId !== null || editingMealId !== null}
+                      />
+                      <Button
+                        title={deletingMealId === meal.id ? 'Deleting...' : 'Delete'}
+                        color="#d32f2f"
+                        onPress={() => handleDeleteMeal(meal)}
+                        disabled={deletingMealId !== null || editingMealId !== null}
+                      />
+                    </View>
+
+                  </View>
+
+                )}
               </View>
             ))}
           </ScrollView>
@@ -744,7 +1209,7 @@ export default function HomeScreen() {
           borderColor: '#888888',
           padding: 12,
           marginBottom: 12,
-          color: '#FFFFFF',
+          color: colors.text,
         }}
       />
 
@@ -761,7 +1226,7 @@ export default function HomeScreen() {
           borderColor: '#888888',
           padding: 12,
           marginBottom: 20,
-          color: '#FFFFFF',
+          color: colors.text,
         }}
       />
 

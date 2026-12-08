@@ -1123,3 +1123,418 @@ Confirmed working: authentication, secure photo listing, OpenAI analysis, persis
 Implemented; test on iPhone: today's food diary (the diary UI was just added, but its on-device result has not yet been confirmed).
 
 Future tasks: ESP32 capture timestamps and editable meal dates; choosing past dates in the diary; editing/deleting meals; calorie/protein targets; handling loading and database errors clearly; and improving the app layout.
+
+## Update — 3 December 2026: Date Navigation in the Food Diary
+
+### What I built
+- A `◀ Today ▶` row above the totals so I can move the diary back and forward one day at a time.
+- The calorie and protein totals and the food diary now follow the selected day, not just today.
+- Headings change to match: "Today's Calories" / "Today's Food Diary" on today, and "Calories" / "Food Diary – Yesterday" (or a date such as "Tue 1 Dec") on other days.
+- The ▶ button is disabled on today, because there can be no meals in the future.
+
+### Why
+Until now the app could only ever show today. To look at history (a Phase 1 roadmap item) the screen needs to know *which day* it is showing. The database functions `getDailyTotals(date)` and `getMealsByDate(date)` already accepted a date, so only `mobile/src/app/index.tsx` had to change.
+
+### Important technical concepts
+
+**1. One piece of state drives the whole screen**
+```tsx
+const [selectedDate, setSelectedDate] = useState(new Date());
+```
+`selectedDate` is the single source of truth for "which day am I looking at". The buttons only change this value. The totals and meals are then reloaded because of it.
+
+**2. `useEffect` with a dependency list**
+```tsx
+useEffect(() => {
+  if (loggedIn) {
+    selectedDateRef.current = selectedDate;
+    refreshDailyTotals(selectedDate);
+    refreshFoodDiary(selectedDate);
+  }
+}, [loggedIn, selectedDate]);
+```
+The array at the end means: run this after login, and again whenever `loggedIn` or `selectedDate` changes. Before this change the loading effect only listed `[loggedIn]`, so it ran once after login. I split it in two so saved AI analyses (`loadSavedMeals`) still load only once, while the totals and diary reload per day.
+
+**3. Moving a date by whole days**
+```tsx
+const newDate = new Date(selectedDate);   // copy, never change the original
+newDate.setDate(newDate.getDate() + offset);
+```
+`setDate` handles month and year boundaries for us (1 Dec minus 1 day becomes 30 Nov). I copy the date first because React state should never be changed directly: you create a new value and pass it to `setSelectedDate`.
+
+**4. Comparing days with `isSameDay()`**
+Two `Date` objects almost never have exactly the same time, so `===` is useless for "same day". The helper compares the year, month and day-of-month separately and ignores the time. `formatDayLabel()` uses it to print "Today" or "Yesterday".
+
+**5. Default parameters**
+```tsx
+async function refreshFoodDiary(date: Date = selectedDate) { ... }
+```
+If no date is passed in, the function uses the selected day. That is why the existing calls after saving a meal still work unchanged.
+
+**6. `useRef` and ignoring slow, out-of-date answers**
+Imagine tapping ◀ twice quickly. Two requests go out; if the older one (for the day you've already left) finishes last, it would overwrite the screen with the wrong day's meals under the wrong label. To prevent that, each refresh function checks after its `await`:
+```tsx
+if (!isSameDay(date, selectedDateRef.current)) return;
+```
+A *ref* (`useRef`) holds a value that can change without redrawing the screen, and always holds the latest value. A normal variable inside an `async` function would still hold the value from when the function started, so it could not tell us that the user has since moved on. This kind of bug is called a **race condition**.
+
+### How it works (the flow)
+1. Tap ◀ → `changeDay(-1)` → `setSelectedDate(yesterday)`.
+2. React redraws and sees `selectedDate` changed → the effect runs.
+3. The effect asks Supabase for yesterday's totals and meals.
+4. When the answers arrive (and are still for the selected day), the state is updated and the screen redraws.
+
+### What I learned
+- Put the "what am I showing?" choice in one piece of state and let everything else follow from it.
+- A dependency list on `useEffect` decides *when* code re-runs.
+- Dates are awkward: copy them before changing them, and compare days by their parts, not with `===`.
+- Async requests can finish in a different order than they started.
+
+### Limitations and future improvements
+- Day boundaries use the phone's local time, as before.
+- If the app stays open past midnight, "Today" is worked out each time the screen redraws; navigating or reloading refreshes it.
+- You can only step one day at a time. A calendar date picker (needs an extra package) could come later.
+- A failed database request still looks like an empty day. Better error handling is a separate roadmap item.
+- Meals saved while viewing another day still get an `eaten_at` of "now", so they appear on today, not the day being viewed. Editing meal times is a later roadmap item.
+
+### How to test it yourself
+1. Start the app: `cd mobile` then `npx.cmd expo start --tunnel -c`.
+2. Log in. You should see "Today" with today's totals and diary, and ▶ greyed out.
+3. Tap ◀. The label becomes "Yesterday" and the totals and diary change to that day's meals (or "No meals recorded on this day.").
+4. Keep tapping ◀ to older days, then tap ▶ back to today.
+5. Tap ◀ quickly several times. The label and meals should always end up matching.
+6. On today, analyse a photo. The totals and diary should update as before.
+
+
+## Update — 3 December 2026: Deleting Meals
+
+### What I built
+- A **Delete** button on every meal card in the food diary.
+- Pressing it shows a confirmation ("Delete this meal?") with Cancel and Delete.
+- On confirm, the meal is removed from the `meals` table, and the daily totals, the diary and the photo gallery results all refresh.
+- The photo itself is NOT deleted. It stays in storage and in the gallery, and can be analysed again later.
+
+### Why
+AI estimates are sometimes wrong, and photos get taken by accident. I need a way to remove a bad meal so it stops counting towards my daily totals. (Editing meals is the next step.)
+
+### Important technical concepts
+
+**1. `deleteMeal()` in `supabase.ts`**
+```ts
+const { data, error } = await supabase
+  .from('meals')
+  .delete()
+  .eq('id', id)
+  .select('id');
+```
+- `.delete()` removes rows, and `.eq('id', id)` limits it to the one meal with that id. Without `.eq()` a delete would target every row it is allowed to touch, so the filter matters.
+- `.select('id')` at the end asks Supabase to send back the rows it deleted.
+
+**2. Row Level Security can fail silently**
+If RLS has no DELETE policy, Supabase does not return an error. It simply deletes zero rows. So the function checks *both* things:
+```ts
+if (error) return false;                       // the database complained
+if (!data || data.length === 0) return false;  // no error, but nothing was deleted
+```
+Without the second check the app would say "deleted" while the meal was still there. Lesson: "no error" does not always mean "it worked".
+
+If delete is ever blocked, the fix is a DELETE policy, run in the Supabase SQL editor:
+```sql
+create policy "Users can delete their own meals"
+on public.meals for delete to authenticated
+using (auth.uid() = user_id);
+```
+It means: a logged-in user may delete a row only when the row's `user_id` is their own id.
+
+**3. `Alert.alert` with buttons**
+```tsx
+Alert.alert('Delete this meal?', 'message', [
+  { text: 'Cancel', style: 'cancel' },
+  { text: 'Delete', style: 'destructive', onPress: async () => { ... } },
+]);
+```
+The third argument is an array of buttons. `style: 'destructive'` shows the button in red on iPhone, and `onPress` is the code that runs when it is tapped. Confirming before a delete matters because a deleted row cannot be brought back.
+
+**4. `try ... finally`**
+```tsx
+setDeletingMealId(meal.id);
+try {
+  ...delete and refresh...
+} finally {
+  setDeletingMealId(null);
+}
+```
+Code in `finally` always runs, even if there was an early `return` or an error. This guarantees the button is never left stuck on "Deleting...".
+
+**5. Preventing double taps**
+`deletingMealId` state remembers which meal is being deleted. While it is not `null`, every Delete button is disabled. This avoids sending two delete requests for the same meal.
+
+**6. Keeping every copy of the data in sync**
+The same meal appears in three places on screen: the daily totals, the diary list, and the gallery result under the photo (the `analyses` state). After a delete, all three must be refreshed:
+```tsx
+await refreshDailyTotals();
+await refreshFoodDiary();
+await loadSavedMeals();   // rebuilds the gallery results from the database
+```
+Reloading from the database keeps it simple: the database is the single source of truth, so the screen cannot drift away from it.
+
+### How it works (the flow)
+1. Tap Delete → `handleDeleteMeal(meal)` shows the confirmation.
+2. Tap Delete again → `deleteMeal(meal.id)` asks Supabase to delete that row.
+3. If a row was really deleted, the totals, diary and gallery are reloaded; otherwise an error message is shown.
+
+### What I learned
+- A database call can "succeed" without doing anything, so check how many rows were affected.
+- `finally` is the safe place for cleanup such as re-enabling a button.
+- Show a confirmation before any action that cannot be undone.
+- When the same data appears in several places, reload it from the one source of truth.
+
+### Limitations and future improvements
+- Deleting is permanent: there is no undo or "recently deleted" list.
+- The Delete button also appears on past days, so old meals can be deleted too.
+- Deleting a meal does not delete its photo from storage.
+- Re-analysing the photo later creates a new meal with an eaten time of "now".
+
+### How to test it yourself
+1. Start the app: `cd mobile` then `npx.cmd expo start --tunnel -c`, and log in.
+2. Analyse a photo so there is a test meal in today's diary. Note today's totals.
+3. Tap Delete on that meal, then Cancel. Nothing should change.
+4. Tap Delete again, then confirm. The meal should disappear, the totals should drop by its amounts, and the result under its photo in the gallery should disappear too.
+5. If you see "Could not delete", the database is probably blocking deletes. Add the DELETE policy above in the Supabase SQL editor and try again.
+
+
+## Update — 3 December 2026: Fixing Black Text on a Black Background (Dark Mode)
+
+### What went wrong
+On my iPhone in dark mode, the app's background turned black but the text stayed black, so nothing could be read. The login boxes had the opposite problem: their text was hard-coded white, which would be invisible in light mode.
+
+### Why it happened
+- `app.json` has `"userInterfaceStyle": "automatic"`, so the app follows the phone's light or dark setting.
+- The navigation theme in `_layout.tsx` changes the background to dark, but it does not change the colour of plain React Native `<Text>`, which is always black by default.
+- Hard-coding a colour such as `'#FFFFFF'` only works in one of the two modes.
+
+### The fix (in `mobile/src/app/index.tsx`)
+```tsx
+function useThemeColors() {
+  const scheme = useColorScheme();            // 'dark', 'light' or null
+  return Colors[scheme === 'dark' ? 'dark' : 'light'];
+}
+
+function Text({ style, ...props }: TextProps) {
+  const colors = useThemeColors();
+  return <RNText style={[{ color: colors.text }, style]} {...props} />;
+}
+```
+- `useColorScheme()` is a React Native hook that tells us whether the phone is in light or dark mode.
+- `Colors` (from `constants/theme.ts`) holds one set of colours for each mode.
+- I renamed React Native's `Text` to `RNText` when importing, then wrote our own `Text` that wraps it and adds the right colour. All 21 existing `<Text>` elements picked up the fix without being edited one by one.
+- The login text boxes now use `colors.text` instead of a fixed white.
+
+### Concepts
+- **Custom hook:** a function whose name starts with `use` that calls other hooks. `useThemeColors` packages "get the right colours" so any component can reuse it.
+- **Wrapper component:** a component that renders another one with extra behaviour added. `{ style, ...props }` takes out `style` and passes everything else straight on.
+- **Style arrays:** `style={[a, b]}` merges styles, and later items win. Putting our colour first lets a caller's own `color` still override it.
+- **Never hard-code a colour that must work in both modes.** Take it from a theme instead.
+
+### Limitations
+- Only text and the login boxes are themed. Buttons use the iPhone's default blue, which is readable on both backgrounds. The grey card borders (`#888888`) work on both.
+- The `explore.tsx` template screen was not changed.
+
+### How to test it
+1. Restart with `npx.cmd expo start --tunnel -c`.
+2. In dark mode, all text should be white on black.
+3. Switch the iPhone to light mode (Settings > Display & Brightness) and check the text turns black on white.
+
+
+## Update — 3 December 2026: Editing Meals
+
+### What I built
+- An **Edit** button next to Delete on every diary card.
+- Pressing it turns the card into three text boxes (name, calories, protein) with **Cancel** and **Save** buttons.
+- Save checks the values, updates the meal in the database, then refreshes the totals, the diary and the result under the photo in the gallery.
+- Only the name, calories and protein can be changed. The photo, notes and eaten time are left alone.
+
+### Why
+The AI's estimates are only approximate. If it calls my chicken wrap a burger, or guesses the portion badly, I need to correct the numbers so my daily totals are right.
+
+### Important technical concepts
+
+**1. `updateMeal()` in `supabase.ts`**
+```ts
+const { data, error } = await supabase
+  .from('meals')
+  .update({ food_name, calories, protein_g })
+  .eq('id', id)
+  .select('id');
+```
+- `.update()` changes only the columns we list. The other columns (`photo_filename`, `notes`, `eaten_at`) keep their values.
+- `.eq('id', id)` limits the change to this one meal.
+- As with delete, `.select('id')` returns the rows that changed. If it comes back empty, nothing was updated (Row Level Security can block an update without an error), so the function returns `false`.
+- `saveMeal()` uses `upsert()` (insert or update by photo). Editing uses `update()` by `id`, because we are changing a row that already exists.
+
+**2. Text boxes hold text, not numbers**
+```tsx
+const [editCalories, setEditCalories] = useState('');
+<TextInput value={editCalories} onChangeText={setEditCalories} keyboardType="decimal-pad" />
+```
+A `TextInput` is a *controlled input*: React state holds what it shows (`value`), and every keystroke calls `onChangeText` to update that state. The state is a string, so it is converted with `Number(...)` only when saving.
+
+**3. Validating input before saving**
+```tsx
+const calories = Number(caloriesText);
+if (caloriesText === '' || !Number.isFinite(calories) || calories < 0) { ...show an alert... }
+```
+- `Number('')` is `0`, so an empty box would silently become 0. The empty check catches that.
+- `Number('abc')` is `NaN` ("not a number"). `Number.isFinite()` rejects `NaN` and infinity.
+- Some keyboards use a comma as the decimal point, so `.replace(',', '.')` turns `12,5` into `12.5` first.
+- Never trust what a user types. Check it before it reaches the database.
+
+**4. One card is edited at a time**
+`editingMealId` holds the id of the meal being edited (or `null`). Each card asks `editingMealId === meal.id` to decide whether to show the text boxes or the normal view. This is *conditional rendering* using the ternary `condition ? A : B`.
+
+**5. Closing the editor when it could get stuck**
+While one card is open, the Edit and Delete buttons on all cards are disabled. If I then moved to another day, that card would leave the screen but `editingMealId` would stay set, leaving every button disabled. So `changeDay()` calls `cancelEditing()` first, and logging out also clears it. Whenever a piece of state means "something is in progress", ask what could end that something without going through the normal path.
+
+**6. Reload from the database after saving**
+Just like delete, a successful save calls `refreshDailyTotals()`, `refreshFoodDiary()` and `loadSavedMeals()`, so every place the meal appears shows the new values.
+
+### How it works (the flow)
+1. Tap Edit → `startEditing(meal)` stores the meal's id and copies its values into the boxes.
+2. Change the values and tap Save → `handleSaveEdit(meal)` validates them.
+3. If valid → `updateMeal()` writes the change; the editor closes and the screen reloads.
+4. If invalid, or the database refuses → an alert explains, and the editor stays open so nothing typed is lost.
+
+### What I learned
+- Controlled inputs: state is the single source of truth for what the text box shows.
+- Typed text must be converted and validated before it is used as a number.
+- `update()` changes chosen columns of one row; `upsert()` inserts or updates based on a unique key.
+- Disabling buttons and cleaning up state stops the UI getting into a stuck state.
+
+### Limitations and future improvements
+- **Re-analysing overwrites edits:** pressing Analyse Photo on a photo whose meal was edited saves a fresh AI estimate over my changes. A warning, or skipping re-analysis of edited meals, could come later.
+- The eaten date and time cannot be edited yet. That is a separate roadmap item.
+- The AI's `notes` text is not editable.
+- The on-screen keyboard may cover the text boxes on small phones.
+
+### How to test it yourself
+1. Start the app: `cd mobile` then `npx.cmd expo start --tunnel -c`, and log in.
+2. Tap Edit on a meal. The boxes should hold its current values, and the other Edit and Delete buttons should be greyed out.
+3. Tap Cancel. Nothing should change.
+4. Edit again: change the calories (for example 500 to 650) and Save. The card, the daily total, and the result under the photo in the gallery should all show the new values.
+5. Try empty boxes, letters, or a negative number. You should get an alert, and nothing should be saved.
+6. Open Edit, then tap ◀ to another day and back. The buttons should not stay greyed out.
+7. If you see "Could not save", the database may block updates. Tell me and I'll give you a policy to add.
+
+
+## Update — 8 December 2026: Running the App in a Browser (and the `window is not defined` Error)
+
+### What happened
+I ran `npx.cmd expo start --web` to test the app on my computer without scanning a QR code. The server crashed with `ReferenceError: window is not defined`.
+
+### Why it happened
+- `app.json` had `"web": { "output": "static" }`. In this mode Expo **pre-renders** every page ahead of time using Node.js (called *server-side rendering*, or SSR) so the page arrives ready-made.
+- Node.js is not a browser, so browser-only things such as `window` and `localStorage` do not exist there.
+- Supabase is set up to save the login with AsyncStorage. In the browser, AsyncStorage uses `window.localStorage`. During pre-rendering, Supabase tried to read the saved login, found no `window`, and crashed.
+- The phone app never pre-renders, so it was never affected.
+
+### The fix
+In `mobile/app.json` I changed `"output": "static"` to `"output": "single"`. "Single" means a *single-page app*: the browser downloads the app and runs it itself, with no pre-rendering in Node, so `window` always exists.
+
+### Concepts
+- **Server-side rendering (SSR):** building the page on a server before sending it. It is good for search engines and loading speed, but your code must not touch browser-only things while it runs there.
+- **Single-page app (SPA):** the browser runs everything. This suits an app behind a login, which does not need to be found by search engines.
+- Code that works on a phone can fail on the web because the two places provide different things. Always read the first line of an error: `window is not defined` tells you the code is running somewhere with no browser.
+
+### Limitations
+- Alert popups (`Alert.alert`) do nothing in a browser, so the delete confirmation and the validation messages will not appear on the web version. Test those on the phone.
+- The web version is only a convenience for quick layout and logic checks.
+
+### How to test it
+1. In the VS Code terminal, stop any running server with `Ctrl+C`.
+2. In the `mobile` folder run `npx.cmd expo start --web`.
+3. A browser tab should open at `http://localhost:8081` showing the login screen.
+
+
+## Update — 8 December 2026: Editing When a Meal Was Eaten
+
+### What I built
+- The Edit form now has a **When eaten** row with a native iPhone date and time picker.
+- The picker starts on the meal's current time and cannot be set in the future.
+- If I move a meal to a different day, the diary jumps to that day, so the meal does not seem to vanish.
+
+### Why
+`eaten_at` is set to the moment a photo is analysed, not when the food was eaten. A photo analysed days later counted towards the wrong day. Now I can correct it. (The proper long-term fix is the ESP32 recording the real photo time.)
+
+### Important technical concepts
+
+**1. A new package: `@react-native-community/datetimepicker`**
+I installed it with `npx.cmd expo install ...`. Using `expo install` (not plain `npm install`) picks the version that works with my Expo SDK. It is added to `package.json`, and the code is stored in `node_modules`.
+```tsx
+<DateTimePicker
+  value={editEatenAt}
+  mode="datetime"          // date AND time
+  display="compact"        // small buttons that open a popup
+  maximumDate={new Date()} // nothing in the future
+  onChange={(_event, date) => { if (date) setEditEatenAt(date); }}
+/>
+```
+Like a text box, it is a *controlled* component: the `value` comes from state and `onChange` updates it.
+
+**2. An optional field with `?`**
+```ts
+changes: { food_name: string; ...; eaten_at?: string }
+```
+The `?` means `eaten_at` may be left out. `updateMeal()` adds it to the update only when it was given:
+```ts
+if (changes.eaten_at) { fields.eaten_at = changes.eaten_at; }
+```
+So editing only the name never touches the stored time.
+
+**3. Comparing dates**
+`dateA === dateB` compares two different objects, so it is almost never true. To see whether a time changed I compare milliseconds:
+```ts
+editEatenAt.getTime() !== new Date(meal.eaten_at).getTime()
+```
+Only a really changed time is sent to the database.
+
+**4. Spreading an optional property**
+```ts
+...(timeChanged && { eaten_at: editEatenAt.toISOString() })
+```
+If `timeChanged` is true, this adds `eaten_at` to the object. If false, it adds nothing. `toISOString()` turns a Date into text such as `2026-12-07T13:30:00.000Z` (UTC), which is what the database expects for a timestamp.
+
+**5. Validating the time**
+The picker already blocks future dates, but I check again when saving (with one minute of slack), because a screen limit should never be the only protection.
+
+**6. Following the meal to its new day**
+```ts
+if (timeChanged && !isSameDay(editEatenAt, selectedDate)) { setSelectedDate(newDay); }
+```
+Changing `selectedDate` makes the effect from the date-navigation feature reload the totals and diary, so I did not need to write new loading code. I also keep the current time of day in `newDay`. If I used the meal's own time, going forward a day at a time could be blocked by the "no future dates" check in `changeDay()` when that time is later than now.
+
+### How it works (the flow)
+1. Tap Edit → the picker shows the meal's current time.
+2. Change the date or time, then tap Save → the values are checked.
+3. The update is sent (including `eaten_at` only if it changed).
+4. Same day: the totals and diary reload. Different day: the screen switches to that day.
+
+### What I learned
+- `expo install` adds a package at a version that suits my Expo version.
+- Compare dates with `getTime()`, not `===`.
+- Send only what changed.
+- Reuse existing behaviour: changing one piece of state (`selectedDate`) triggered all the reloading.
+
+### Limitations and future improvements
+- The picker is for iPhone (Expo Go). It does not work in the browser version.
+- The diary card shows only the time of day, not the date, because the selected day is shown at the top.
+- Re-analysing a photo keeps the corrected time, but still overwrites an edited name and numbers.
+- A later improvement is for the ESP32 to record the real capture time automatically.
+
+### How to test it yourself
+1. Start the app (`npx.cmd expo start --tunnel` in `mobile`) and log in.
+2. Tap Edit on a meal. The "When eaten" row should show the meal's current date and time.
+3. Change only the time (for example 13:00) and Save. The meal should stay on the same day with the new time.
+4. Edit again and set the date to yesterday, then Save. The screen should jump to yesterday, showing the meal there, and today's totals should drop.
+5. Tap ▶ to go back to today and check the meal is no longer there.
+6. Try to pick a time in the future. The picker should not let you.
+7. Edit only the name of a meal and Save. Its time should not change.
