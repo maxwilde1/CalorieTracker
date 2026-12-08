@@ -1673,3 +1673,118 @@ Custom SMTP will also be needed anyway before real users sign up, because the bu
 - A **feature switch** (a true/false constant) lets finished code sit in the project without being visible to users.
 - Check what a hosted service allows on its free default settings before designing around it.
 - Say plainly when an earlier instruction was wrong, and correct the record. I kept the original entry and added this note, so the history stays honest.
+
+
+## Update — 8 December 2026: Automatic Food Analysis on Upload (Phase 2)
+
+### What I built
+- The `upload-photo` Edge Function now analyses each photo itself, straight after it is saved, and stores the meal in the `meals` table. The meal is already in the app when I open it, with no need to press Analyse Photo.
+- Photos are now saved into the owner's folder (`<user id>/<random>.jpg`). Before, they were saved at the top level of the bucket, where the app and `analyse-photo` could not see them.
+- The AI also says whether the photo is food (`is_food`). Photos of a wall, a table and so on are kept but create no meal.
+- All three Edge Functions are now saved in the project under `supabase/functions/`, so they are under version control. Before, they existed only inside Supabase.
+
+### Why
+The goal of the project is to track food with as little manual effort as possible. Pressing a button on the ESP32 should be enough.
+
+### Important technical concepts
+
+**1. Edge Functions run on Supabase's servers, not my phone**
+They are written in TypeScript for **Deno**, a runtime similar to Node.js. `Deno.serve(handler)` runs `handler` for every request. The code I edit in the project folder does nothing until it is **deployed** (pasted into the Supabase dashboard, or sent with the Supabase CLI).
+
+**2. Secrets**
+Settings such as `OPENAI_API_KEY` live in Supabase's secrets and are read with `Deno.env.get("NAME")`. They are never written in the code or sent to GitHub. I added `DEVICE_OWNER_USER_ID` (which user the ESP32's photos belong to) and an optional `AUTO_ANALYSE` switch (set to `off` to stop automatic analysis without changing code).
+
+**3. Who owns a photo? The device has no login**
+The ESP32 proves itself with a shared token (`x-device-token`), but a token does not say *which user* it belongs to. With one user, the simplest answer is one secret holding my user id. With many users, a `devices` table linking tokens to users would be needed.
+
+**4. The service role key bypasses Row Level Security**
+`upload-photo` uses `SUPABASE_SERVICE_ROLE_KEY`, which ignores RLS. That is why it can write a meal for a user who is not logged in. It is safe only because it stays on the server and the function checks the device token first. The id is also checked against a UUID pattern, because it becomes part of a file path (this blocks tricks like `../`).
+
+**5. Background work with `EdgeRuntime.waitUntil()`**
+```ts
+EdgeRuntime.waitUntil(analyseAndSaveMeal(...));
+return Response.json({ message: "Photo saved successfully!", filename });
+```
+The OpenAI call takes a few seconds. `waitUntil` lets it carry on *after* the reply has been sent, so the ESP32 is not kept waiting (and does not time out). The reply keeps the same format as before, so the ESP32 code needed no changes.
+
+**6. Never pay twice: idempotency**
+Before calling OpenAI, the function checks whether a meal already exists for that photo. If the check itself fails, it stops. The final save uses `upsert` with `ignoreDuplicates: true`. An operation that is safe to repeat is called *idempotent*.
+
+**7. Never trust the AI's answer**
+The reply is checked before saving: `is_food` must be true or false, the name must be real text, calories must be between 0 and 10,000 and protein between 0 and 1,000. Anything else is thrown away. The AI is a helper, not an authority.
+
+**8. Failing safely**
+`analyseAndSaveMeal` never throws. If OpenAI is down or the answer is bad, it logs the problem and stops, and the photo is still saved and the ESP32 still gets "success".
+
+**9. Testing without the real services**
+I could not use the real Supabase or OpenAI from here, so I tested with a *fake network*: the test replaces `fetch` with a function that returns pretend answers. It checked 14 cases: a food photo, a non-food photo, a duplicate, the kill switch, silly numbers, a missing or bad owner id, a wrong token, a non-JPEG file and OpenAI being down. All passed. Fake tests prove the logic, not the live setup, so the real test is pressing the ESP32 button after deploying.
+
+**10. Keep a backup before changing a live system**
+The old version of the function is saved as `index.previous.txt` (a `.txt` so it can never be deployed by accident).
+
+### How it works (the flow)
+1. Press the ESP32 button → it sends the photo with its device token.
+2. `upload-photo` checks the token and that the file is a JPEG, then saves it to `<owner id>/<random>.jpg`.
+3. It replies "Photo saved successfully!" straight away.
+4. In the background it checks no meal exists, asks OpenAI, and checks the answer.
+5. If it is food, the meal is saved (`eaten_at` is filled in by the database as the current time). The app shows it the next time it loads that day.
+
+### What I learned
+- A server function and the app that uses it must agree on conventions (here: the `<user id>/` folder). The old upload code did not, so uploads never reached the gallery without being moved by hand.
+- Do slow work after replying.
+- Make repeated actions harmless, and check anything an AI returns.
+- Put server code in version control, and keep a way back.
+
+### Limitations and future improvements
+- `eaten_at` is the time the photo *reached Supabase*. If the ESP32 was offline, that is later than when the food was eaten. Phase 3 (the ESP32 sending the real capture time) fixes this.
+- The diary does not refresh by itself while the app is open. Reload the app or change day to see new meals.
+- `list-photos` returns at most 100 photos in name order (the names are random), so once there are many photos the gallery may not show the newest. It should sort newest first.
+- Each automatic analysis costs a small amount of OpenAI credit. Photos taken in quick succession (like the early 5-second test) would all be analysed. Setting `AUTO_ANALYSE` to `off` stops it.
+- Old photos uploaded at the bucket's top level are not visible to the app.
+
+### How to switch it on and test it
+1. Supabase > **Authentication > Users**: copy your user's UID.
+2. **Edge Functions > Secrets**: add `DEVICE_OWNER_USER_ID` with that UID. Do this BEFORE step 3, because the new code refuses uploads without it.
+3. **Edge Functions > upload-photo > Code**: replace the code with the contents of `supabase/functions/upload-photo/index.ts` and deploy.
+4. Photograph some food with the ESP32 and wait about 15 seconds.
+5. Open the app: the meal should be in today's diary. If not, check the function's **Logs** for "Meal saved automatically" or an error.
+6. Photograph a wall: the photo appears in the gallery but no meal is created.
+
+
+---
+
+## Tabs, summaries and pull-to-refresh
+
+### What we built
+1. The app is now split into four **tabs**: Today (the diary), Photos, Summary and Settings.
+2. **Pull-to-refresh**: drag down on Today, Photos or Summary to reload.
+3. The Photos tab shows the **newest photo first** (this needs the `list-photos` function redeployed).
+4. The Summary tab shows the last 7 or 30 days: average calories and protein, days logged, days within your goals, and a bar chart.
+5. Goals and Log out moved to the Settings tab.
+
+### How it works
+- **One big file became several small ones.** `index.tsx` had grown to about 1,800 lines. Each tab is now its own file in `src/app/` (Expo Router turns every file in that folder into a screen). Shared code moved out: `lib/helpers.ts` (date and goal maths), `lib/types.ts`, `components/app-text.tsx` (the dark-mode Text), `components/screen.tsx` (the scrolling page with pull-to-refresh) and `components/login-screen.tsx`.
+- **The login gate moved to `_layout.tsx`.** It shows the login screen when logged out and the tabs when logged in. Because the tabs only exist while logged in, logging out removes them and everything they held, so nothing private is left behind.
+- **A context shares the goals.** Today, Summary and Settings all need the goals. `lib/goals-context.tsx` loads them once, and every tab reads them with `useGoals()`. When Settings saves new goals, the other tabs update straight away.
+- **Tabs stay alive when you switch.** A tab does not reload just because you went to another one. So each tab uses `useFocusEffect`, which runs every time the tab comes back into view, and reloads its data. The first focus is skipped because the screen has just loaded.
+- **Summary** makes one request (`getMealsInRange`) for the whole period, adds the meals up per day, and works out the stats from those totals. Only days with at least one meal count towards averages, otherwise a day you forgot to log would drag the average to zero. The calorie goal is treated as a limit (a day counts if it is at or under it), and the protein goal as a minimum (a day counts if it reaches it).
+- The chart is drawn with plain Views, so no chart library was needed. It uses one colour, a dashed goal line, and you can tap a bar to read that day's numbers.
+
+### What I learned
+- Split a big file when it gets hard to find things. Moving code is safest when the code itself stays the same.
+- A shared value used by several screens belongs in a context, not copied into each screen.
+- Screens in tabs are not recreated, so they need a way to notice they were revisited.
+- Charts do not need a library for something this simple.
+
+### Limitations and future improvements
+- The Android and web tab icons are still the template's two sample pictures. iPhones use proper icons.
+- The Summary reloads when you open it or pull down. It does not update by itself while you stare at it.
+- The summary does not break calories down by meal type or show carbs and fat.
+
+### How to test it
+1. Start the app (`npx.cmd expo start --tunnel -c` from the `mobile` folder) and log in. You should see four tabs along the bottom.
+2. **Today**: change day with the arrows, edit and delete a meal as before. Pull down to refresh.
+3. **Photos**: open it, and pull down. Photos load by themselves. Analyse one, then go to Today: the meal should be there.
+4. **Summary**: switch between 7 and 30 days and between Calories and Protein. Tap a bar to see that day.
+5. **Settings**: change a goal and save, then check the progress bars on Today and the goal line on Summary. Log out should return you to the login screen.
+6. **Newest-first photos**: in Supabase, open Edge Functions > list-photos > Code, replace it with `supabase/functions/list-photos/index.ts` from this project and deploy.

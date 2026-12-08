@@ -1,0 +1,60 @@
+// BACKUP of the upload-photo function exactly as it was deployed BEFORE
+// automatic analysis was added (8 December 2026).
+// It is a .txt file on purpose, so it is never deployed by accident.
+// To go back to it: paste this code into the function and deploy.
+
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+Deno.serve(async (req) => {
+  // 1. Check the device token
+  const providedToken = req.headers.get("x-device-token");
+  const correctToken = Deno.env.get("DEVICE_UPLOAD_TOKEN");
+
+  if (!correctToken || providedToken !== correctToken) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  // 2. Read the photo
+  const photo = await req.arrayBuffer();
+
+  if (photo.byteLength === 0) {
+    return new Response("No photo received", { status: 400 });
+  }
+
+  // Check the JPEG file signature
+const bytes = new Uint8Array(photo);
+
+if (
+  bytes.length < 4 ||
+  bytes[0] !== 0xFF ||
+  bytes[1] !== 0xD8 ||
+  bytes[2] !== 0xFF
+) {
+  return new Response("Invalid JPEG image", { status: 400 });
+}
+
+  // 3. Connect to Supabase Storage
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+  );
+
+  // 4. Generate a unique filename
+  const filename = `${crypto.randomUUID()}.jpg`;
+
+  // 5. Save the photo
+  const { error } = await supabase.storage
+    .from("food-photos")
+    .upload(filename, photo, {
+      contentType: "image/jpeg",
+    });
+
+  if (error) {
+    return new Response(error.message, { status: 500 });
+  }
+
+  return Response.json({
+    message: "Photo saved successfully!",
+    filename: filename,
+  });
+});

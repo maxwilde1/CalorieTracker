@@ -556,3 +556,35 @@ export async function resetPasswordWithCode(
 
   return 'ok';
 }
+
+
+// --------------------------------------------------
+// MEALS BETWEEN TWO DATES (used by the Summary tab)
+// --------------------------------------------------
+
+// Returns every meal eaten from `start` up to (but not including) `end`,
+// as a list of { calories, protein_g, eaten_at }. The Summary tab adds
+// them up per day itself, so one request covers a whole week or month.
+// Returns null when the request FAILED (an empty list = no meals).
+export async function getMealsInRange(start: Date, end: Date) {
+
+  const { data, error } = await supabase
+    .from('meals')
+    .select('calories, protein_g, eaten_at')
+    .gte('eaten_at', start.toISOString())
+    .lt('eaten_at', end.toISOString())
+    .order('eaten_at', { ascending: true });
+
+  if (error) {
+    console.log('Summary error:', error.message);
+    return null;
+  }
+
+  // Supabase can return numeric columns as text, so the Summary tab
+  // converts them with Number()
+  return (data ?? []) as {
+    calories: number | string;
+    protein_g: number | string;
+    eaten_at: string;
+  }[];
+}
