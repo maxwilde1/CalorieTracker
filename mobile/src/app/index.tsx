@@ -30,6 +30,12 @@ import {
   getMealsByDate,
   deleteMeal,
   updateMeal,
+  logoutUser,
+  getGoals,
+  saveGoals,
+  sendPasswordResetCode,
+  resetPasswordWithCode,
+  type Goals,
 } from '../lib/supabase';
 
 // Describes each photo returned by Supabase
@@ -88,6 +94,60 @@ function formatDayLabel(date: Date) {
     ...(date.getFullYear() !== today.getFullYear() && { year: 'numeric' }),
   });
 }
+
+// --------------------------------------------------
+// FEATURE SWITCH: PASSWORD RECOVERY
+// --------------------------------------------------
+
+// The "Forgot password?" button is hidden while this is false.
+// The recovery code below is finished, but it only works once Supabase
+// has a custom email sender (SMTP) set up, because the emailed code must
+// be added to the Reset Password email template, and Supabase only allows
+// editing templates with custom SMTP.
+// To turn it on later: set up SMTP, put {{ .Token }} in the template, then
+// change false to true.
+const PASSWORD_RECOVERY_ENABLED: boolean = false;
+
+
+// --------------------------------------------------
+// GOAL HELPERS
+// --------------------------------------------------
+
+// Turns the text typed into a goal box into a number.
+// Blank is allowed and means "no goal" (null).
+// Returns { ok: false } when the text is not a sensible whole number.
+function parseGoal(text: string, max: number) {
+
+  const cleaned = text.trim().replace(',', '.');
+
+  if (cleaned === '') return { ok: true, value: null as number | null };
+
+  const number = Number(cleaned);
+
+  if (!Number.isFinite(number) || number <= 0 || number > max) {
+    return { ok: false, value: null as number | null };
+  }
+
+  return { ok: true, value: Math.round(number) as number | null };
+}
+
+// Works out how far through a daily goal someone is.
+// percent is for the width of the bar (never more than 100).
+function goalProgress(total: number, goal: number, unit: string) {
+
+  const percent = Math.min(100, Math.max(0, (total / goal) * 100));
+  const difference = Math.round(goal - total);
+
+  return {
+    percent,
+    over: difference < 0,
+    label:
+      difference >= 0
+        ? `${difference} ${unit} left of ${goal}`
+        : `${-difference} ${unit} over ${goal}`,
+  };
+}
+
 
 // --------------------------------------------------
 // LIGHT / DARK MODE COLOURS
@@ -166,6 +226,30 @@ export default function HomeScreen() {
   // Used to stop the Delete button being pressed twice.
   const [deletingMealId, setDeletingMealId] = useState<string | null>(null);
 
+  // NEW: Did the diary and totals load? 'loading', 'error' or 'ready'.
+  // This lets the screen tell a FAILED request apart from an empty day.
+  const [dayStatus, setDayStatus] =
+    useState<'loading' | 'error' | 'ready'>('loading');
+
+  // NEW: Daily goals (null = not set) and the goals form
+  const [goals, setGoals] = useState<Goals>({
+    calorie_goal: null,
+    protein_goal_g: null,
+  });
+  const [showGoalsForm, setShowGoalsForm] = useState(false);
+  const [goalCaloriesText, setGoalCaloriesText] = useState('');
+  const [goalProteinText, setGoalProteinText] = useState('');
+  const [savingGoals, setSavingGoals] = useState(false);
+
+  // NEW: Forgot-password screens.
+  // 'login' = normal login, 'request-code' = ask for an emailed code,
+  // 'enter-code' = type the code and a new password.
+  const [authMode, setAuthMode] =
+    useState<'login' | 'request-code' | 'enter-code'>('login');
+  const [resetCode, setResetCode] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+
   // NEW: Editing a meal.
   // editingMealId is the meal whose card is open for editing (null = none).
   // The text boxes always hold TEXT, so the three values are strings
@@ -225,6 +309,10 @@ export default function HomeScreen() {
         setTodayMeals([]);
         setSelectedDate(new Date());
         setEditingMealId(null);
+        setGoals({ calorie_goal: null, protein_goal_g: null });
+        setShowGoalsForm(false);
+        setAuthMode('login');
+        setDayStatus('loading');
         setDailyTotals({
           calories: 0,
           protein_g: 0,
@@ -251,6 +339,9 @@ export default function HomeScreen() {
 
       // Retrieves previously saved AI analyses
       loadSavedMeals();
+
+      // NEW: Retrieves the saved daily goals
+      loadGoals();
     }
 
   }, [loggedIn]);
@@ -269,8 +360,12 @@ export default function HomeScreen() {
       // Remember which day we are now showing
       selectedDateRef.current = selectedDate;
 
-      refreshDailyTotals(selectedDate);
-      refreshFoodDiary(selectedDate);
+      // Clear the previous day straight away, so one day's numbers are
+      // never shown under another day's label while we wait
+      setTodayMeals([]);
+      setDailyTotals({ calories: 0, protein_g: 0 });
+
+      refreshDay(selectedDate, true);
     }
 
   }, [loggedIn, selectedDate]);
@@ -400,6 +495,10 @@ export default function HomeScreen() {
     // Retrieves previously saved meals from PostgreSQL
     const meals = await getSavedMeals();
 
+    // null means the request failed. Keep the results already on screen
+    // instead of wiping them.
+    if (meals === null) return;
+
     // Links each photo filename to its saved analysis
     const savedAnalyses: Record<string, PhotoAnalysis> = {};
 
@@ -424,40 +523,36 @@ export default function HomeScreen() {
 
 
   // --------------------------------------------------
-  // NEW: REFRESH DAILY NUTRITION TOTALS
+  // NEW: LOAD THE TOTALS AND THE DIARY FOR ONE DAY
   // --------------------------------------------------
 
-  // date defaults to the selected day, so existing calls still work
-  async function refreshDailyTotals(date: Date = selectedDate) {
+  // Loads both the totals and the meals for a day, at the same time.
+  // date defaults to the selected day, so existing calls still work.
+  // showLoading is true when the user has just moved to a new day.
+  async function refreshDay(date: Date = selectedDate, showLoading = false) {
 
-    // Calls the function in supabase.ts
-    const totals = await getDailyTotals(date);
+    if (showLoading) setDayStatus('loading');
+
+    // Promise.all runs both requests together and waits for both
+    const [totals, meals] = await Promise.all([
+      getDailyTotals(date),
+      getMealsByDate(date),
+    ]);
 
     // If the user moved to another day while we waited, drop this answer
     if (!isSameDay(date, selectedDateRef.current)) return;
 
-    // Updates React state if the request succeeds
-    if (totals) {
-
-      setDailyTotals({
-        calories: totals.calories,
-        protein_g: totals.protein_g,
-      });
+    // null means a request FAILED. This is different from an empty day,
+    // which comes back as an empty list.
+    if (totals === null || meals === null) {
+      setDayStatus('error');
+      return;
     }
-  }
 
-
-  // --------------------------------------------------
-  // REFRESH TODAY'S FOOD DIARY
-  // --------------------------------------------------
-
-  async function refreshFoodDiary(date: Date = selectedDate) {
-
-    // Gets meals with an eaten_at timestamp on the selected day
-    const meals = await getMealsByDate(date);
-
-    // If the user moved to another day while we waited, drop this answer
-    if (!isSameDay(date, selectedDateRef.current)) return;
+    setDailyTotals({
+      calories: totals.calories,
+      protein_g: totals.protein_g,
+    });
 
     // Convert Supabase numeric values into JavaScript numbers
     setTodayMeals(meals.map((meal) => ({
@@ -467,6 +562,232 @@ export default function HomeScreen() {
       protein_g: Number(meal.protein_g),
       eaten_at: meal.eaten_at,
     })));
+
+    setDayStatus('ready');
+  }
+
+
+  // --------------------------------------------------
+  // NEW: LOG OUT
+  // --------------------------------------------------
+
+  function handleLogout() {
+
+    Alert.alert(
+      'Log out?',
+      'You will need your email and password to log back in.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Log out',
+          style: 'destructive',
+          onPress: async () => {
+
+            const loggedOut = await logoutUser();
+
+            // When it works, the login listener at the top of this file
+            // sees the change and shows the login screen by itself.
+            if (!loggedOut) {
+              Alert.alert('Could not log out', 'Please try again.');
+            }
+          },
+        },
+      ]
+    );
+  }
+
+
+  // --------------------------------------------------
+  // NEW: DAILY GOALS
+  // --------------------------------------------------
+
+  // Loads the saved goals (if the request fails we just show no goals)
+  async function loadGoals() {
+    const saved = await getGoals();
+    if (saved) setGoals(saved);
+  }
+
+  // Opens the goals form with the current goals filled in
+  function openGoalsForm() {
+    setGoalCaloriesText(goals.calorie_goal ? String(goals.calorie_goal) : '');
+    setGoalProteinText(goals.protein_goal_g ? String(goals.protein_goal_g) : '');
+    setShowGoalsForm(true);
+  }
+
+  // Checks and saves the goals
+  async function handleSaveGoals() {
+
+    if (savingGoals) return;
+
+    // Calories up to 20000, protein up to 1000 g. Blank = no goal.
+    const calories = parseGoal(goalCaloriesText, 20000);
+    const protein = parseGoal(goalProteinText, 1000);
+
+    if (!calories.ok || !protein.ok) {
+      Alert.alert(
+        'Check the numbers',
+        'Goals must be whole numbers above 0. Leave a box empty for no goal.'
+      );
+      return;
+    }
+
+    setSavingGoals(true);
+
+    try {
+      const saved = await saveGoals(calories.value, protein.value);
+
+      if (!saved) {
+        Alert.alert(
+          'Could not save goals',
+          'Your goals were not saved. Check the user_goals table exists in Supabase and that you are online.'
+        );
+        return;
+      }
+
+      setGoals({
+        calorie_goal: calories.value,
+        protein_goal_g: protein.value,
+      });
+      setShowGoalsForm(false);
+
+    } finally {
+      setSavingGoals(false);
+    }
+  }
+
+  // Shows a progress bar under a daily total (or nothing if no goal is set)
+  function renderGoalProgress(total: number, goal: number | null, unit: string) {
+
+    // No goal set, or the day has not finished loading
+    if (goal === null || dayStatus !== 'ready') return null;
+
+    const progress = goalProgress(total, goal, unit);
+
+    return (
+      <View style={{ marginTop: 8 }}>
+
+        {/* The grey bar behind */}
+        <View
+          style={{
+            height: 8,
+            borderRadius: 4,
+            backgroundColor: '#88888844',
+            overflow: 'hidden',
+          }}
+        >
+          {/* The coloured part: green while under the goal, red when over */}
+          <View
+            style={{
+              height: 8,
+              width: `${progress.percent}%`,
+              backgroundColor: progress.over ? '#d32f2f' : '#2e7d32',
+            }}
+          />
+        </View>
+
+        <Text style={{ fontSize: 12, marginTop: 4 }}>
+          {progress.label}
+        </Text>
+
+      </View>
+    );
+  }
+
+  // What to show in a total box: dots while loading, a dash on error
+  function totalText(value: number, unit: string) {
+    if (dayStatus === 'loading') return '…';
+    if (dayStatus === 'error') return '—';
+    return `${Math.round(value)} ${unit}`;
+  }
+
+
+  // --------------------------------------------------
+  // NEW: FORGOT PASSWORD
+  // --------------------------------------------------
+
+  // Step 1: ask for a code to be emailed
+  async function handleSendCode() {
+
+    if (resetBusy) return;
+
+    const trimmed = email.trim();
+
+    if (trimmed === '') {
+      Alert.alert('Email needed', 'Please enter your email address.');
+      return;
+    }
+
+    setResetBusy(true);
+
+    try {
+      const sent = await sendPasswordResetCode(trimmed);
+
+      if (sent) {
+        setAuthMode('enter-code');
+      } else {
+        Alert.alert(
+          'Could not send the code',
+          'Check the email address, wait a minute, and try again.'
+        );
+      }
+
+    } finally {
+      setResetBusy(false);
+    }
+  }
+
+  // Step 2: check the code and set the new password
+  async function handleResetPassword() {
+
+    if (resetBusy) return;
+
+    if (resetCode.trim() === '') {
+      Alert.alert('Code needed', 'Enter the code from the email.');
+      return;
+    }
+
+    // Supabase's default minimum password length is 6
+    if (newPassword.length < 6) {
+      Alert.alert('Password too short', 'Use at least 6 characters.');
+      return;
+    }
+
+    setResetBusy(true);
+
+    try {
+      const result = await resetPasswordWithCode(
+        email.trim(),
+        resetCode.trim(),
+        newPassword
+      );
+
+      if (result === 'bad-code') {
+        Alert.alert(
+          'Code not accepted',
+          'The code may be wrong or expired. You can ask for a new one.'
+        );
+        return;
+      }
+
+      // Either way we are now logged in (the code worked)
+      setLoggedIn(true);
+      setAuthMode('login');
+      setResetCode('');
+      setNewPassword('');
+      setPassword('');
+
+      if (result === 'ok') {
+        Alert.alert('Password changed', 'You are now logged in.');
+      } else {
+        Alert.alert(
+          'Logged in, but...',
+          'The code worked, but your new password was not saved. Try again from the login screen.'
+        );
+      }
+
+    } finally {
+      setResetBusy(false);
+    }
   }
 
 
@@ -577,8 +898,7 @@ export default function HomeScreen() {
       } else {
 
         // Same day: reload everything that showed this meal
-        await refreshDailyTotals();
-        await refreshFoodDiary();
+        await refreshDay();
       }
 
       await loadSavedMeals();   // updates the result under the photo too
@@ -620,8 +940,7 @@ export default function HomeScreen() {
               }
 
               // Reload everything that showed this meal
-              await refreshDailyTotals();
-              await refreshFoodDiary();
+              await refreshDay();
 
               // Rebuilds the photo gallery results from the database,
               // so the deleted meal's result disappears there too
@@ -675,9 +994,8 @@ export default function HomeScreen() {
 
       if (saved) {
 
-        // NEW: Recalculate totals after saving the meal
-        await refreshDailyTotals();
-        await refreshFoodDiary();
+        // NEW: Recalculate totals and diary after saving the meal
+        await refreshDay();
 
         Alert.alert(
           'Meal saved!',
@@ -743,20 +1061,98 @@ export default function HomeScreen() {
         }}
       >
 
-        {/* App heading */}
-        <Text
+        {/* App heading, with the Goals and Log out buttons */}
+        <View
           style={{
-            fontSize: 28,
-            fontWeight: 'bold',
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
             marginBottom: 12,
           }}
         >
-          CalorieTracker
-        </Text>
+          <Text style={{ fontSize: 24, fontWeight: 'bold', flexShrink: 1 }}>
+            CalorieTracker
+          </Text>
+
+          <View style={{ flexDirection: 'row', gap: 4 }}>
+            <Button title="Goals" onPress={openGoalsForm} />
+            <Button title="Log out" color="#d32f2f" onPress={handleLogout} />
+          </View>
+        </View>
 
         <Text style={{ marginBottom: 12 }}>
           Welcome back! You're logged in.
         </Text>
+
+
+        {/* ------------------------------------------ */}
+        {/* NEW: DAILY GOALS FORM (opened by Goals)    */}
+        {/* ------------------------------------------ */}
+
+        {showGoalsForm && (
+          <View
+            style={{
+              padding: 12,
+              borderWidth: 1,
+              borderColor: '#888888',
+              borderRadius: 10,
+              marginBottom: 12,
+            }}
+          >
+            <Text style={{ fontWeight: 'bold' }}>Daily goals</Text>
+            <Text style={{ fontSize: 12, marginTop: 2 }}>
+              Leave a box empty for no goal.
+            </Text>
+
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 13 }}>Calories (kcal)</Text>
+                <TextInput
+                  value={goalCaloriesText}
+                  onChangeText={setGoalCaloriesText}
+                  keyboardType="number-pad"
+                  placeholder="e.g. 2000"
+                  placeholderTextColor="#AAAAAA"
+                  style={editInputStyle}
+                />
+              </View>
+
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 13 }}>Protein (g)</Text>
+                <TextInput
+                  value={goalProteinText}
+                  onChangeText={setGoalProteinText}
+                  keyboardType="number-pad"
+                  placeholder="e.g. 120"
+                  placeholderTextColor="#AAAAAA"
+                  style={editInputStyle}
+                />
+              </View>
+
+            </View>
+
+            <View
+              style={{
+                flexDirection: 'row',
+                justifyContent: 'flex-end',
+                gap: 8,
+                marginTop: 8,
+              }}
+            >
+              <Button
+                title="Cancel"
+                onPress={() => setShowGoalsForm(false)}
+                disabled={savingGoals}
+              />
+              <Button
+                title={savingGoals ? 'Saving...' : 'Save goals'}
+                onPress={handleSaveGoals}
+                disabled={savingGoals}
+              />
+            </View>
+          </View>
+        )}
 
 
         {/* ------------------------------------------ */}
@@ -786,6 +1182,33 @@ export default function HomeScreen() {
             disabled={isSameDay(selectedDate, new Date())}
           />
         </View>
+
+
+        {/* ------------------------------------------ */}
+        {/* NEW: ERROR MESSAGE if the day could not load */}
+        {/* ------------------------------------------ */}
+
+        {dayStatus === 'error' && (
+          <View
+            style={{
+              padding: 12,
+              borderWidth: 1,
+              borderColor: '#d32f2f',
+              borderRadius: 10,
+              marginBottom: 12,
+            }}
+          >
+            <Text style={{ fontWeight: 'bold' }}>
+              Couldn't load your meals
+            </Text>
+            <Text style={{ marginTop: 4 }}>
+              Check your internet connection and try again.
+            </Text>
+            <View style={{ alignItems: 'flex-start', marginTop: 4 }}>
+              <Button title="Try again" onPress={() => refreshDay(selectedDate, true)} />
+            </View>
+          </View>
+        )}
 
 
         {/* ------------------------------------------ */}
@@ -822,8 +1245,11 @@ export default function HomeScreen() {
                 marginTop: 6,
               }}
             >
-              {Math.round(dailyTotals.calories)} kcal
+              {totalText(dailyTotals.calories, 'kcal')}
             </Text>
+
+            {/* NEW: progress towards the daily calorie goal */}
+            {renderGoalProgress(dailyTotals.calories, goals.calorie_goal, 'kcal')}
 
           </View>
 
@@ -850,8 +1276,11 @@ export default function HomeScreen() {
                 marginTop: 6,
               }}
             >
-              {Math.round(dailyTotals.protein_g)} g
+              {totalText(dailyTotals.protein_g, 'g')}
             </Text>
+
+            {/* NEW: progress towards the daily protein goal */}
+            {renderGoalProgress(dailyTotals.protein_g, goals.protein_goal_g, 'g')}
 
           </View>
 
@@ -871,7 +1300,16 @@ export default function HomeScreen() {
             : `Food Diary – ${formatDayLabel(selectedDate)}`}
         </Text>
 
-        {todayMeals.length === 0 ? (
+        {todayMeals.length === 0 && dayStatus !== 'ready' ? (
+
+          // Still loading, or failed: never claim "no meals" here
+          <Text style={{ marginBottom: 20 }}>
+            {dayStatus === 'loading'
+              ? 'Loading your meals...'
+              : 'Your meals could not be loaded.'}
+          </Text>
+
+        ) : todayMeals.length === 0 ? (
           <Text style={{ marginBottom: 20 }}>
             {isSameDay(selectedDate, new Date())
               ? 'No meals recorded today.'
@@ -1176,6 +1614,126 @@ export default function HomeScreen() {
   // LOGIN SCREEN
   // --------------------------------------------------
 
+  // NEW: the two forgot-password screens use the same style as login
+  if (authMode !== 'login') {
+
+    return (
+      <View
+        style={{
+          flex: 1,
+          justifyContent: 'center',
+          padding: 24,
+        }}
+      >
+
+        <Text style={{ fontSize: 28, marginBottom: 12 }}>
+          Reset password
+        </Text>
+
+        {authMode === 'request-code' ? (
+
+          // ---------- STEP 1: ask for a code ----------
+          <View>
+
+            <Text style={{ marginBottom: 16 }}>
+              Enter your email address and we will email you a code.
+            </Text>
+
+            <TextInput
+              placeholder="Email"
+              placeholderTextColor="#AAAAAA"
+              autoCapitalize="none"
+              keyboardType="email-address"
+              value={email}
+              onChangeText={setEmail}
+              style={{
+                borderWidth: 1,
+                borderColor: '#888888',
+                padding: 12,
+                marginBottom: 16,
+                color: colors.text,
+              }}
+            />
+
+            <Button
+              title={resetBusy ? 'Sending...' : 'Send code'}
+              onPress={handleSendCode}
+              disabled={resetBusy}
+            />
+
+          </View>
+
+        ) : (
+
+          // ---------- STEP 2: enter the code and a new password ----------
+          <View>
+
+            <Text style={{ marginBottom: 16 }}>
+              We sent a code to {email.trim()}. Enter it below and choose a
+              new password.
+            </Text>
+
+            <TextInput
+              placeholder="Code from the email"
+              placeholderTextColor="#AAAAAA"
+              autoCapitalize="none"
+              keyboardType="number-pad"
+              value={resetCode}
+              onChangeText={setResetCode}
+              style={{
+                borderWidth: 1,
+                borderColor: '#888888',
+                padding: 12,
+                marginBottom: 12,
+                color: colors.text,
+              }}
+            />
+
+            <TextInput
+              placeholder="New password (6+ characters)"
+              placeholderTextColor="#AAAAAA"
+              secureTextEntry
+              value={newPassword}
+              onChangeText={setNewPassword}
+              style={{
+                borderWidth: 1,
+                borderColor: '#888888',
+                padding: 12,
+                marginBottom: 16,
+                color: colors.text,
+              }}
+            />
+
+            <Button
+              title={resetBusy ? 'Saving...' : 'Change password'}
+              onPress={handleResetPassword}
+              disabled={resetBusy}
+            />
+
+            <View style={{ marginTop: 12 }}>
+              <Button
+                title="Send a new code"
+                onPress={() => setAuthMode('request-code')}
+                disabled={resetBusy}
+              />
+            </View>
+
+          </View>
+
+        )}
+
+        <View style={{ marginTop: 12 }}>
+          <Button
+            title="Back to log in"
+            onPress={() => setAuthMode('login')}
+            disabled={resetBusy}
+          />
+        </View>
+
+      </View>
+    );
+  }
+
   return (
 
     <View
@@ -1241,6 +1799,17 @@ export default function HomeScreen() {
         onPress={handleLogin}
         disabled={loading}
       />
+
+      {/* NEW: starts the forgot-password flow (hidden until the switch
+          PASSWORD_RECOVERY_ENABLED above is turned on) */}
+      {PASSWORD_RECOVERY_ENABLED && (
+        <View style={{ marginTop: 12 }}>
+          <Button
+            title="Forgot password?"
+            onPress={() => setAuthMode('request-code')}
+          />
+        </View>
+      )}
 
     </View>
   );

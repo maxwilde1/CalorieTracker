@@ -212,7 +212,7 @@ export async function getSavedMeals() {
 
   if (userError || !user) {
     console.log('Cannot load meals: user not logged in');
-    return [];
+    return null;
   }
 
   // Retrieves this user's meals, newest first
@@ -224,7 +224,7 @@ export async function getSavedMeals() {
 
   if (error) {
     console.log('Load meals error:', error.message);
-    return [];
+    return null;   // null = the request FAILED (an empty list = no meals)
   }
 
   return data ?? [];
@@ -295,7 +295,7 @@ export async function getMealsByDate(date: Date = new Date()) {
 
   if (error) {
     console.log('Food diary error:', error.message);
-    return [];
+    return null;   // null = the request FAILED (an empty list = a day with no meals)
   }
 
   return data ?? [];
@@ -396,4 +396,163 @@ export async function updateMeal(
 
   console.log('Meal updated successfully!');
   return true;
+}
+
+
+// --------------------------------------------------
+// LOG OUT
+// --------------------------------------------------
+
+// Ends the login session. Returns true if it worked.
+export async function logoutUser() {
+
+  const { error } = await supabase.auth.signOut();
+
+  if (error) {
+    console.log('Logout error:', error.message);
+    return false;
+  }
+
+  console.log('Logged out');
+  return true;
+}
+
+
+// --------------------------------------------------
+// DAILY GOALS (calories and protein)
+// --------------------------------------------------
+
+// The two goals. null means "no goal set".
+export type Goals = {
+  calorie_goal: number | null;
+  protein_goal_g: number | null;
+};
+
+// Loads this user's goals.
+// Returns null if the request FAILED, or a Goals object (with null values
+// if the user has not set any goals yet).
+export async function getGoals(): Promise<Goals | null> {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot load goals: user not logged in');
+    return null;
+  }
+
+  // maybeSingle() returns one row, or null (without an error)
+  // when the user has not saved any goals yet
+  const { data, error } = await supabase
+    .from('user_goals')
+    .select('calorie_goal, protein_goal_g')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  if (error) {
+    console.log('Load goals error:', error.message);
+    return null;
+  }
+
+  return {
+    calorie_goal: data?.calorie_goal ?? null,
+    protein_goal_g: data?.protein_goal_g ?? null,
+  };
+}
+
+// Saves this user's goals (one row per user). Returns true if it worked.
+export async function saveGoals(
+  calorie_goal: number | null,
+  protein_goal_g: number | null
+) {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot save goals: user not logged in');
+    return false;
+  }
+
+  // upsert = insert the row the first time, update it afterwards.
+  // user_id is the primary key, so each user can only have one row.
+  const { data, error } = await supabase
+    .from('user_goals')
+    .upsert(
+      {
+        user_id: user.id,
+        calorie_goal,
+        protein_goal_g,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id' }
+    )
+    .select('user_id');
+
+  if (error) {
+    console.log('Save goals error:', error.message);
+    return false;
+  }
+
+  if (!data || data.length === 0) {
+    console.log('Save goals: no rows saved (check the policies)');
+    return false;
+  }
+
+  return true;
+}
+
+
+// --------------------------------------------------
+// PASSWORD RECOVERY (with an emailed code)
+// --------------------------------------------------
+
+// Step 1: asks Supabase to email a recovery code to this address.
+// Returns true if the request was accepted.
+export async function sendPasswordResetCode(email: string) {
+
+  const { error } = await supabase.auth.resetPasswordForEmail(email);
+
+  if (error) {
+    console.log('Send reset code error:', error.message);
+    return false;
+  }
+
+  return true;
+}
+
+// Step 2: checks the emailed code, then sets the new password.
+// Returns:
+//   'ok'                - the password was changed (and the user is logged in)
+//   'bad-code'          - the code was wrong or has expired
+//   'password-not-saved' - the code worked but the new password was refused
+export async function resetPasswordWithCode(
+  email: string,
+  code: string,
+  newPassword: string
+): Promise<'ok' | 'bad-code' | 'password-not-saved'> {
+
+  // Checking a valid code also logs the user in
+  const { error: verifyError } = await supabase.auth.verifyOtp({
+    email,
+    token: code,
+    type: 'recovery',
+  });
+
+  if (verifyError) {
+    console.log('Verify code error:', verifyError.message);
+    return 'bad-code';
+  }
+
+  // Now that we are logged in, we are allowed to change the password
+  const { error: updateError } = await supabase.auth.updateUser({
+    password: newPassword,
+  });
+
+  if (updateError) {
+    console.log('Update password error:', updateError.message);
+    return 'password-not-saved';
+  }
+
+  return 'ok';
 }

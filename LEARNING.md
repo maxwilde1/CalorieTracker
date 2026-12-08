@@ -1538,3 +1538,138 @@ Changing `selectedDate` makes the effect from the date-navigation feature reload
 5. Tap ▶ to go back to today and check the meal is no longer there.
 6. Try to pick a time in the future. The picker should not let you.
 7. Edit only the name of a meal and Save. Its time should not change.
+
+
+## Update — 8 December 2026: Error Handling, Log Out, Daily Goals and Password Recovery
+
+Four features were added together. Each has its own part below.
+
+### Part 1 — Loading and error states
+
+**What was wrong:** when a database request failed, `getMealsByDate()` returned an empty list, so the screen said "No meals recorded" and looked exactly like a day with no meals. Failed totals were silently ignored.
+
+**The fix**
+- `getMealsByDate()` and `getSavedMeals()` now return `null` when the request FAILS, and a list (possibly empty) when it works. `getDailyTotals()` already returned `null` on failure.
+- A new state holds the status of the day: `const [dayStatus, setDayStatus] = useState<'loading' | 'error' | 'ready'>('loading')`.
+- One function, `refreshDay()`, loads the totals and the meals together:
+```tsx
+const [totals, meals] = await Promise.all([getDailyTotals(date), getMealsByDate(date)]);
+if (totals === null || meals === null) { setDayStatus('error'); return; }
+```
+- The screen now shows "Loading your meals..." while waiting, and a red "Couldn't load your meals" box with a **Try again** button when it fails. The totals show `…` while loading and `—` on error. "No meals recorded" only appears when the status is `'ready'`.
+- When you change day, the old day's meals and totals are cleared straight away, so one day's numbers are never shown under another day's label.
+- A failed `getSavedMeals()` no longer wipes the results under the photos; the old ones stay.
+
+**Concepts**
+- **Union type:** `'loading' | 'error' | 'ready'` means the value can only be one of those three words. TypeScript warns if I mistype one.
+- **`Promise.all([a, b])`:** starts both requests at once and waits for both, which is faster than doing them one after another.
+- **Make failure visible:** returning `null` for "failed" and `[]` for "nothing there" lets the screen show different messages for different situations.
+- **Replacing two functions with one:** `refreshDailyTotals()` and `refreshFoodDiary()` were always called together, so they became `refreshDay()`. This also means one status for both.
+
+**How to test:** turn on airplane mode, then tap ◀ to change day. You should see the red error box and `—` in the totals, never "No meals recorded". Turn airplane mode off and tap Try again.
+
+### Part 2 — Log out
+
+- `logoutUser()` in `supabase.ts` calls `supabase.auth.signOut()`.
+- A red **Log out** button sits at the top right, with a confirmation ("Log out?").
+- I did not need to change the screen by hand. The login listener from earlier (`onAuthStateChange`) notices there is no session any more, sets `loggedIn` to false and clears private data (photos, meals, totals, goals).
+- **Concept:** one place (the listener) reacts to the login state, so every way of logging out or in (button, expired session, password reset) behaves the same.
+
+**How to test:** tap Log out, then Log out again to confirm. You should land on the login screen with nothing from the last session visible.
+
+### Part 3 — Daily calorie and protein goals
+
+**New database table.** Goals need somewhere to be stored, so I added a `user_goals` table (one row per user). It is created by running this in the Supabase SQL editor:
+```sql
+create table public.user_goals (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  calorie_goal integer check (calorie_goal is null or calorie_goal > 0),
+  protein_goal_g integer check (protein_goal_g is null or protein_goal_g > 0),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_goals enable row level security;
+
+create policy "Users can read their own goals"
+  on public.user_goals for select to authenticated
+  using (auth.uid() = user_id);
+
+create policy "Users can add their own goals"
+  on public.user_goals for insert to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "Users can change their own goals"
+  on public.user_goals for update to authenticated
+  using (auth.uid() = user_id) with check (auth.uid() = user_id);
+```
+- `primary key` on `user_id` means each user can have only one row.
+- `references auth.users(id) on delete cascade` ties the row to a real user, and removes it if that user is deleted.
+- `check (... > 0)` makes the database itself refuse a goal of 0 or less.
+- Row Level Security (RLS) plus the three policies mean a user can only read, add or change their own row. There is deliberately no delete policy.
+
+**The code**
+- `getGoals()` returns `null` if the request failed, or the goals (with `null` for any goal not set). It uses `.maybeSingle()`, which gives one row or `null` without an error when there is no row yet.
+- `saveGoals()` uses `upsert` with `onConflict: 'user_id'`: it inserts the first time and updates after that.
+- A **Goals** button opens a small form with two boxes. Leaving a box empty means "no goal". The helper `parseGoal()` turns the text into a whole number and rejects anything that is not sensible.
+- Under each daily total there is a progress bar and a label such as "800 kcal left of 2000" or "150 kcal over 2000".
+```tsx
+const percent = Math.min(100, Math.max(0, (total / goal) * 100));
+<View style={{ width: `${percent}%`, backgroundColor: over ? '#d32f2f' : '#2e7d32' }} />
+```
+The grey bar is one `View`, and the coloured fill is a second `View` inside it whose width is a percentage. `Math.min(100, ...)` stops the bar overflowing, and it turns red when over the goal. No new package was needed.
+
+**Concepts:** database constraints, RLS policies, `upsert`, optional values (`null`), and building a progress bar from percentage widths.
+
+**How to test:** run the SQL above, tap Goals, enter 2000 and 120, and Save. Bars should appear under the totals. Check a day with meals, then go over the goal (for example set a goal of 100 kcal) and check the bar turns red and says "over". Empty a box and Save to remove that goal.
+
+### Part 4 — Password recovery with an emailed code
+
+**Why not the normal link?** Supabase's reset email contains a link that opens a web page, which my app does not have (that is why the page would not load). Handling that link inside a phone app needs "deep links", which are fiddly and unreliable in Expo Go. Instead the app uses the *code* method, which needs no link.
+
+**The flow**
+1. On the login screen tap **Forgot password?** and enter the email. `sendPasswordResetCode()` calls `supabase.auth.resetPasswordForEmail(email)`.
+2. Supabase emails a code. Type the code and a new password.
+3. `resetPasswordWithCode()` calls `verifyOtp({ email, token, type: 'recovery' })`. A valid code logs the user in. Then `updateUser({ password })` saves the new password.
+- The function returns `'ok'`, `'bad-code'` or `'password-not-saved'`, so the screen can show the right message.
+
+**One setting is needed in Supabase:** the email must actually contain the code. In the Supabase dashboard go to **Authentication > Email Templates > Reset Password** and put `{{ .Token }}` in the message, for example: `Your CalorieTracker code is {{ .Token }}`. Without it the email only has the link.
+
+**Concepts:** OTP (one-time password), why a sensitive action must be confirmed through something only the account owner has (their email inbox), and that a verified code temporarily gives a login session, which is what allows the password change.
+
+**Limitations**
+- Supabase's built-in email sender allows only a few emails per hour, and they may land in spam.
+- Codes expire after a short time.
+- The password rule is a 6-character minimum (Supabase's default).
+
+**How to test:** after editing the email template, log out, tap Forgot password?, enter your email, check your inbox (and spam) for the code, enter it with a new password, and check you are logged in. Then log out and log back in with the new password.
+
+### What I learned overall
+- Separating "failed" from "empty" makes an app far less confusing.
+- One listener for the login state keeps every screen in step.
+- Security rules (RLS) belong in the database, not just in the app.
+- Choose the approach that works in the environment you actually have (Expo Go cannot easily use email links).
+
+### Limitations
+- Alerts do not appear in the browser version, so test these on the phone.
+- The home screen now has more on it. If it gets crowded, the next improvement is a proper settings screen or tabs.
+
+
+## Correction — 8 December 2026: Password Recovery Is Switched Off For Now
+
+### What I found
+Part 4 above said to put `{{ .Token }}` into the Reset Password email template. That was wrong for my setup. In the Supabase dashboard, **Authentication > Email Templates** shows the banner "Set up custom SMTP to edit templates". With Supabase's built-in email sender, the templates cannot be edited, so the reset email only ever contains a link (which has no page to open in my app) and never the code.
+
+### What I did
+- The code for the "Forgot password?" flow is finished and stays in the project, but the button is hidden by a switch at the top of `index.tsx`: `const PASSWORD_RECOVERY_ENABLED: boolean = false;`
+- For now, a forgotten password can be reset by running a short SQL command in the Supabase SQL editor (this app has one user, me).
+
+### To switch it on later
+1. Set up a custom SMTP email sender in Supabase (Authentication > Emails > SMTP settings). Free options exist, such as Brevo or Resend.
+2. Edit the Reset Password template so it contains `{{ .Token }}`.
+3. Change `PASSWORD_RECOVERY_ENABLED` to `true`.
+Custom SMTP will also be needed anyway before real users sign up, because the built-in sender only allows a few emails an hour.
+
+### What I learned
+- A **feature switch** (a true/false constant) lets finished code sit in the project without being visible to users.
+- Check what a hosted service allows on its free default settings before designing around it.
+- Say plainly when an earlier instruction was wrong, and correct the record. I kept the original entry and added this note, so the history stays honest.
