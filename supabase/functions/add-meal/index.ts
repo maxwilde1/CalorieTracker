@@ -165,7 +165,18 @@ async function askOpenAI(
 // THE FUNCTION THE APP CALLS
 // --------------------------------------------------
 
-Deno.serve(async (req) => {
+// CORS: when the app runs as a WEBSITE, the browser first asks the function
+// "may a page on another address call you?" (an OPTIONS request) and only
+// continues if the answer carries these headers. Phones do not need this,
+// but the website does, otherwise every call fails in the browser.
+// Access is still protected by the login token, not by the address.
+const corsHeaders = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+};
+
+async function handler(req: Request): Promise<Response> {
 
   if (req.method !== "POST") {
     return fail("Method not allowed", 405);
@@ -364,4 +375,23 @@ Deno.serve(async (req) => {
     protein_estimated: proteinEstimated,
     note: aiNote,
   });
+}
+
+// The function the website and the phone actually call:
+// it answers the browser's OPTIONS question, then runs handler() and adds
+// the CORS headers to whatever it replied.
+Deno.serve(async (req) => {
+
+  if (req.method === 'OPTIONS') {
+    return new Response('ok', { headers: corsHeaders });
+  }
+
+  const response = await handler(req);
+
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(corsHeaders)) {
+    headers.set(name, value);
+  }
+
+  return new Response(response.body, { status: response.status, headers });
 });

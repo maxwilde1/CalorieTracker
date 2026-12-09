@@ -18,7 +18,7 @@ export function useScreenPadding() {
   return {
     padding: 24,
     // On the web the tab bar floats along the top, so leave room for it
-    paddingTop: Platform.OS === 'web' ? 96 : insets.top + 16,
+    paddingTop: Platform.OS === 'web' ? 128 : insets.top + 16,
     paddingBottom: insets.bottom + BottomTabInset + 24,
   };
 }

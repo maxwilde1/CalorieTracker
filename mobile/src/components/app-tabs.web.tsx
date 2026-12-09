@@ -40,7 +40,7 @@ export default function AppTabs() {
 
 export function TabButton({ children, isFocused, ...props }: TabTriggerSlotProps) {
   return (
-    <Pressable {...props} style={({ pressed }) => pressed && styles.pressed}>
+    <Pressable {...props} style={({ pressed }) => [styles.tabButton, pressed && styles.pressed]}>
       <ThemedView
         type={isFocused ? 'backgroundSelected' : 'backgroundElement'}
         style={styles.tabButtonView}>
@@ -59,11 +59,15 @@ export function CustomTabList(props: TabListProps) {
   return (
     <View {...props} style={styles.tabListContainer}>
       <ThemedView type="backgroundElement" style={styles.innerContainer}>
+        {/* The name sits on its own row, above the tabs */}
         <ThemedText type="smallBold" style={styles.brandText}>
           CalorieTracker
         </ThemedText>
 
-        {props.children}
+        {/* The four tabs share the width equally, so they fit a phone screen */}
+        <View style={styles.tabRow}>
+          {props.children}
+        </View>
       </ThemedView>
     </View>
   );
@@ -80,24 +84,32 @@ const styles = StyleSheet.create({
   },
   innerContainer: {
     paddingVertical: Spacing.two,
-    paddingHorizontal: Spacing.five,
-    borderRadius: Spacing.five,
-    flexDirection: 'row',
-    alignItems: 'center',
+    paddingHorizontal: Spacing.two,
+    borderRadius: Spacing.three,
+    flexDirection: 'column',
+    alignItems: 'stretch',
     flexGrow: 1,
-    gap: Spacing.two,
+    gap: Spacing.one,
     maxWidth: MaxContentWidth,
   },
   brandText: {
-    marginRight: 'auto',
+    paddingHorizontal: Spacing.two,
+  },
+  tabRow: {
+    flexDirection: 'row',
+    gap: Spacing.one,
+  },
+  tabButton: {
+    flex: 1,
   },
   pressed: {
     opacity: 0.7,
   },
   tabButtonView: {
     paddingVertical: Spacing.one,
-    paddingHorizontal: Spacing.three,
+    paddingHorizontal: Spacing.one,
     borderRadius: Spacing.three,
+    alignItems: 'center',
   },
   externalPressable: {
     flexDirection: 'row',

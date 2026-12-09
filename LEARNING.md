@@ -1942,3 +1942,19 @@ The unique rule on `(user_id, photo_filename)` still works: the database treats 
 - `mobile/vercel.json` tells Vercel how to build it and to send every address to `index.html`, so refreshing on a page like `/photos` still works. `mobile/public/` is copied into `dist`, which is why it also holds a `vercel.json` (and `_redirects` for Netlify).
 - **Fixed for the web:** React Native's `Alert.alert()` does nothing in a browser, so pop-ups, Delete confirmations and Log out confirmations would silently fail. All screens now call `showAlert()` (`src/lib/show-alert.ts`), which uses the normal pop-up on a phone and `window.alert` / `window.confirm` in a browser. Expo picks `show-alert.web.ts` automatically on the web, the same way it picks `date-time-field.web.tsx` for the date picker.
 - **Concept:** a file ending in `.web.tsx` / `.web.ts` replaces the normal file on the website only.
+
+---
+
+## Web fix: CORS and the narrow header
+
+**The problem.** The website showed "Couldn't load your photos" even though the phone app worked.
+
+**Why.** A browser is careful about one page calling a server at a different address. Before the real request it sends a small "may I?" request (called a *preflight*, method OPTIONS). If the server does not answer with the right `Access-Control-Allow-*` headers, the browser blocks the real call. This rule is called **CORS**. Phone apps are not browsers, so they never ask.
+
+**The fix.** `list-photos`, `analyse-photo` and `add-meal` now answer the OPTIONS question and add the CORS headers to every reply. The real work moved into a `handler()` function, and a small `Deno.serve` wrapper around it adds the headers.
+
+**Verify JWT must be OFF** for functions the website calls. The preflight carries no login, so with the toggle on, Supabase's gateway rejects it before our code runs. This stays safe because each function checks the user's login itself with `getUser`.
+
+**`upload-photo`** needs no CORS: only the ESP32 calls it, and it is not a browser. It is protected by the `x-device-token` secret instead.
+
+**Header layout.** The brand name was in the same row as four tabs, which overflowed a phone-width page. It now sits on its own row above the tabs, and the tabs share the width equally (`flex: 1`).
