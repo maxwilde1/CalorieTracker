@@ -115,8 +115,11 @@ export function estimateDailyCalories(p: Profile) {
 // --------------------------------------------------
 
 // "Average" means a normal day for THIS person, i.e. what they chose in
-// Settings. The other choices add or remove a fixed number of calories.
-// Change the numbers here if they feel too big or too small.
+// Settings. The other choices add or remove calories compared with that.
+//
+// The "adjustment" numbers below are only a FALLBACK, used until the
+// person has filled in "About you" in Settings. Once they have, the amounts
+// are worked out from their own details by dayAdjustments() further down.
 export const DAY_ACTIVITY = [
   { name: 'Nothing', adjustment: -300, description: 'Barely moved: sat or rested most of the day' },
   { name: 'Light',   adjustment: -150, description: 'Less movement than a normal day for you' },
@@ -131,4 +134,46 @@ export const DEFAULT_DAY_ACTIVITY = 2; // "Average"
 export function adjustmentText(adjustment: number) {
   if (adjustment === 0) return 'no change';
   return `${adjustment > 0 ? '+' : ''}${adjustment} kcal`;
+}
+
+
+// The real adjustments for the five choices, worked out for this person.
+//
+// Idea: a day is a different activity level, so it burns a different number
+// of calories. The difference between a day and the person's usual day is
+//   (day multiplier - usual multiplier) x their resting calories (BMR)
+// - "Nothing" uses the level 1 multiplier ("no movement"), but never goes
+//   above the person's usual level.
+// - "Light" is halfway between Nothing and usual.
+// - "Higher" and "Heavy" are 2 and 4 slider steps above usual (+0.14, +0.28).
+// So someone with a high usual level loses MORE calories on a "Nothing"
+// day than someone with a low usual level, which is what you would expect.
+//
+// Returns the five amounts (rounded to the nearest 10 kcal) and whether
+// they are personal (true) or the fixed fallback numbers (false).
+export function dayAdjustments(profile: Profile) {
+
+  const estimate = estimateDailyCalories(profile);
+
+  if (!estimate) {
+    return { amounts: DAY_ACTIVITY.map((option) => option.adjustment), personal: false };
+  }
+
+  const usual = activityMultiplier(profile.activity_level!);
+  const nothing = Math.min(activityMultiplier(1), usual);
+  const step = activityMultiplier(1) - activityMultiplier(0); // 0.07
+
+  const multipliers = [
+    nothing,
+    (nothing + usual) / 2,
+    usual,
+    usual + 2 * step,
+    usual + 4 * step,
+  ];
+
+  const amounts = multipliers.map(
+    (multiplier) => Math.round(((multiplier - usual) * estimate.bmr) / 10) * 10 || 0
+  );
+
+  return { amounts, personal: true };
 }

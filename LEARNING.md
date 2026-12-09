@@ -1857,7 +1857,7 @@ create policy "Users can change their own daily activity"
 
 **The daily picker** (`src/app/index.tsx`).
 - "Average" means a normal day *for you*, which is the level set in Settings. If you usually work out for an hour every day and did, choose Average.
-- Fixed adjustments: Nothing -300, Light -150, Average 0, Higher +250, Heavy +500 kcal (the `DAY_ACTIVITY` list in `calories.ts`).
+- The adjustments are worked out from your own details (`dayAdjustments()` in `calories.ts`). A day's calories differ from your usual day by `(day multiplier - usual multiplier) x resting calories (BMR)`. "Nothing" uses the "no movement" multiplier, "Light" is halfway between that and your usual level, and "Higher" / "Heavy" are 2 and 4 slider steps above it. So someone with a high usual activity level loses more calories on a "Nothing" day than someone with a low one. (A first version used the same fixed amounts for everyone, -300 for Nothing, which was far too small for a very active person. The fixed numbers in `DAY_ACTIVITY` are now only a fallback until "About you" is filled in.)
 - The choice is saved per day in `daily_activity`, and the calorie progress bar on Today uses the adjusted goal.
 - The Summary tab still uses your normal calorie goal for every day.
 - **Concept:** the screen shows your tap immediately (an "optimistic" update), then saves it. If saving fails it goes back and tells you. A ref (`activityTouched`) stops a slow load from overwriting a tap, and the check on `selectedDateRef` stops an answer for an old day appearing on a new one.

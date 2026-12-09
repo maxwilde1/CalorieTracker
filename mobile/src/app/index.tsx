@@ -18,6 +18,7 @@ import {
   DAY_ACTIVITY,
   DEFAULT_DAY_ACTIVITY,
   adjustmentText,
+  dayAdjustments,
 } from '@/lib/calories';
 import { formatDayLabel, goalProgress, isSameDay, isoDay } from '@/lib/helpers';
 import {
@@ -243,8 +244,12 @@ export default function TodayScreen() {
   // ACTIVITY FOR THE DAY
   // --------------------------------------------------
 
-  // How many calories this day's activity adds or removes
-  const calorieAdjustment = DAY_ACTIVITY[dayActivity].adjustment;
+  // How many calories each choice adds or removes. These are worked out from
+  // the person's details in Settings (see dayAdjustments in calories.ts).
+  const { amounts: dayAmounts, personal: personalAmounts } = dayAdjustments(profile);
+
+  // How many calories the chosen activity adds or removes for this day
+  const calorieAdjustment = dayAmounts[dayActivity];
 
   // The calorie goal for the selected day (never below 0)
   const adjustedCalorieGoal =
@@ -665,7 +670,7 @@ export default function TodayScreen() {
                   {option.name}
                 </Text>
                 <Text style={{ fontSize: 10, marginTop: 2 }}>
-                  {option.adjustment > 0 ? `+${option.adjustment}` : String(option.adjustment)}
+                  {dayAmounts[index] > 0 ? `+${dayAmounts[index]}` : String(dayAmounts[index])}
                 </Text>
               </Pressable>
             );
@@ -685,6 +690,9 @@ export default function TodayScreen() {
           {' '}For example, if you usually work out for an hour every day and you
           did today, choose Average. Choose a higher or lower option only when
           the day was different from your usual.
+          {personalAmounts
+            ? ' The amounts are worked out from your details in Settings.'
+            : ' Fill in "About you" in Settings to get amounts based on your own body.'}
         </Text>
 
         <Text style={{ fontSize: 12, marginTop: 6, fontWeight: 'bold' }}>
