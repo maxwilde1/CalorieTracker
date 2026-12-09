@@ -4,6 +4,9 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 // Detects whether the app is running on a phone
 import { AppState } from 'react-native';
 
+// The shape of the person's details (weight, age and so on)
+import type { Profile, Sex } from '@/lib/calories';
+
 // Adds URL compatibility for React Native
 import 'react-native-url-polyfill/auto';
 
@@ -500,6 +503,142 @@ export async function saveGoals(
   }
 
   return true;
+}
+
+
+// --------------------------------------------------
+// PROFILE (weight, age, height, sex, usual activity)
+// --------------------------------------------------
+
+// Loads this user's details. Returns null if the request FAILED, or a
+// Profile (with null values if nothing has been saved yet).
+export async function getProfile(): Promise<Profile | null> {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot load profile: user not logged in');
+    return null;
+  }
+
+  const { data, error } = await supabase
+    .from('user_profile')
+    .select('weight_kg, age, height_cm, sex, activity_level')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  if (error) {
+    console.log('Load profile error:', error.message);
+    return null;
+  }
+
+  return {
+    weight_kg: data?.weight_kg == null ? null : Number(data.weight_kg),
+    age: data?.age == null ? null : Number(data.age),
+    height_cm: data?.height_cm == null ? null : Number(data.height_cm),
+    sex: (data?.sex as Sex | null | undefined) ?? null,
+    activity_level:
+      data?.activity_level == null ? null : Number(data.activity_level),
+  };
+}
+
+// Saves this user's details (one row per user). Returns true if it worked.
+export async function saveProfile(profile: Profile) {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) {
+    console.log('Cannot save profile: user not logged in');
+    return false;
+  }
+
+  const { data, error } = await supabase
+    .from('user_profile')
+    .upsert(
+      {
+        user_id: user.id,
+        weight_kg: profile.weight_kg,
+        age: profile.age,
+        height_cm: profile.height_cm,
+        sex: profile.sex,
+        activity_level: profile.activity_level,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id' }
+    )
+    .select('user_id');
+
+  if (error) {
+    console.log('Save profile error:', error.message);
+    return false;
+  }
+
+  if (!data || data.length === 0) {
+    console.log('Save profile: no rows saved (check the policies)');
+    return false;
+  }
+
+  return true;
+}
+
+
+// --------------------------------------------------
+// ONE DAY'S ACTIVITY (nothing / light / average / higher / heavy)
+// --------------------------------------------------
+
+// Loads the activity level saved for one day ("2026-12-09").
+// Returns the level (0 to 4), or null if none is saved or the request failed.
+export async function getDailyActivity(day: string): Promise<number | null> {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) return null;
+
+  const { data, error } = await supabase
+    .from('daily_activity')
+    .select('level')
+    .eq('user_id', user.id)
+    .eq('day', day)
+    .maybeSingle();
+
+  if (error) {
+    console.log('Load daily activity error:', error.message);
+    return null;
+  }
+
+  return data?.level == null ? null : Number(data.level);
+}
+
+// Saves the activity level for one day. Returns true if it worked.
+export async function saveDailyActivity(day: string, level: number) {
+
+  const { data: { user }, error: userError } =
+    await supabase.auth.getUser();
+
+  if (userError || !user) return false;
+
+  const { data, error } = await supabase
+    .from('daily_activity')
+    .upsert(
+      {
+        user_id: user.id,
+        day,
+        level,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,day' }
+    )
+    .select('user_id');
+
+  if (error) {
+    console.log('Save daily activity error:', error.message);
+    return false;
+  }
+
+  return !!data && data.length > 0;
 }
 
 

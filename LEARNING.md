@@ -1788,3 +1788,121 @@ The old version of the function is saved as `index.previous.txt` (a `.txt` so it
 4. **Summary**: switch between 7 and 30 days and between Calories and Protein. Tap a bar to see that day.
 5. **Settings**: change a goal and save, then check the progress bars on Today and the goal line on Summary. Log out should return you to the login screen.
 6. **Newest-first photos**: in Supabase, open Edge Functions > list-photos > Code, replace it with `supabase/functions/list-photos/index.ts` from this project and deploy.
+
+---
+
+## Profile, usual activity and a daily calorie estimate
+
+**What was added:** Settings has a new "About you" card (weight, age, height, sex and a 0-10 "usual activity" slider). From those it estimates how many calories you need a day, with a "Use as my calorie goal" button. The Today tab has a new activity picker (Nothing / Light / Average / Higher / Heavy) that raises or lowers that one day's calorie goal.
+
+**New database tables.** Run this once in the Supabase SQL editor:
+```sql
+create table public.user_profile (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  weight_kg numeric(5,1) check (weight_kg is null or (weight_kg >= 30 and weight_kg <= 300)),
+  age integer check (age is null or (age >= 18 and age <= 100)),
+  height_cm numeric(5,1) check (height_cm is null or (height_cm >= 120 and height_cm <= 230)),
+  sex text check (sex is null or sex in ('male', 'female')),
+  activity_level integer check (activity_level is null or (activity_level >= 0 and activity_level <= 10)),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_profile enable row level security;
+
+create policy "Users can read their own profile"
+  on public.user_profile for select to authenticated
+  using (auth.uid() = user_id);
+
+create policy "Users can add their own profile"
+  on public.user_profile for insert to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "Users can change their own profile"
+  on public.user_profile for update to authenticated
+  using (auth.uid() = user_id) with check (auth.uid() = user_id);
+
+create table public.daily_activity (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  day date not null,
+  level integer not null check (level >= 0 and level <= 4),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, day)
+);
+
+alter table public.daily_activity enable row level security;
+
+create policy "Users can read their own daily activity"
+  on public.daily_activity for select to authenticated
+  using (auth.uid() = user_id);
+
+create policy "Users can add their own daily activity"
+  on public.daily_activity for insert to authenticated
+  with check (auth.uid() = user_id);
+
+create policy "Users can change their own daily activity"
+  on public.daily_activity for update to authenticated
+  using (auth.uid() = user_id) with check (auth.uid() = user_id);
+```
+- `user_profile` is one row per user (like `user_goals`). `daily_activity` is one row per user **per day**, because its primary key is the pair `(user_id, day)`.
+- The `check` rules let the database itself refuse silly values, such as an age of 5 or an activity level of 40.
+- Row Level Security (RLS) means each person can only see and change their own rows.
+
+**The calorie estimate** (`src/lib/calories.ts`).
+- **BMR** (basal metabolic rate) is the energy your body uses just to stay alive. The Mifflin-St Jeor formula estimates it: `10 x weight(kg) + 6.25 x height(cm) - 5 x age`, then `+ 5` for men or `- 161` for women.
+- That is multiplied by an **activity multiplier** to get the calories that keep your weight steady. Level 0 is x1.20 and level 10 is x1.90, in equal steps.
+- The estimate is for adults, so age must be 18 to 100. It is a rough guide, not medical advice.
+- All the numbers and descriptions live in `calories.ts`, so they are easy to change.
+
+**The 0-10 slider** (`src/components/activity-slider.tsx`). React Native has no built-in slider, so it is drawn with plain Views. A `PanResponder` turns finger movement into a number. Because the PanResponder is created only once, it reads the latest width and `onChange` from refs, otherwise it would use stale values from the first render. The `-` and `+` buttons make it easy to set exactly, and screen readers can increase or decrease it too.
+
+**The daily picker** (`src/app/index.tsx`).
+- "Average" means a normal day *for you*, which is the level set in Settings. If you usually work out for an hour every day and did, choose Average.
+- Fixed adjustments: Nothing -300, Light -150, Average 0, Higher +250, Heavy +500 kcal (the `DAY_ACTIVITY` list in `calories.ts`).
+- The choice is saved per day in `daily_activity`, and the calorie progress bar on Today uses the adjusted goal.
+- The Summary tab still uses your normal calorie goal for every day.
+- **Concept:** the screen shows your tap immediately (an "optimistic" update), then saves it. If saving fails it goes back and tells you. A ref (`activityTouched`) stops a slow load from overwriting a tap, and the check on `selectedDateRef` stops an answer for an old day appearing on a new one.
+
+**How to test**
+1. Run the SQL above in Supabase.
+2. Settings: fill in the four details, move the slider, check the estimate changes, then press Save details and Use as my calorie goal.
+3. Today: tap Higher and check the calorie goal changes (e.g. 2000 becomes 2250). Switch days and back to check it is remembered. Tap Average to return to your normal goal.
+
+### Future idea: a weight goal (lose / maintain / gain) with a "how fast?" estimate
+
+**Not built yet.** This is a plan for later, written down with the research behind it so it is not forgotten.
+
+**The plan**
+1. Add a choice in Settings: lose, maintain or gain weight. Maintain is what the app does now (the estimate on the "About you" card).
+2. For lose or gain, let the person pick a daily deficit or surplus (for example 100, 250 or 500 kcal a day below or above their estimate), and show roughly how fast their weight would change.
+3. Keep it adults only (age 18+), which the app already enforces.
+
+**What the research says about "how fast"**
+- The common rule of thumb says a deficit of about **3,500 kcal is needed per pound** lost, which is about **7,700 kcal per kg** (32.2 MJ per kg). It dates back to Wishnofsky's 1950s work and was worked out from very low calorie diet studies.
+- Researchers have shown that this rule **overestimates** the weight actually lost, in most studies they checked.
+- The main reason: it treats the deficit as fixed. In reality, as you lose weight your body burns less (both at rest and when moving), so the same daily deficit gets smaller over time and weight loss **slows down**.
+- The energy needed per kg also **depends on the person**: people with more body fat need a larger total deficit per kg lost than leaner people, because more of what they lose is fat.
+- The US National Institutes of Health built a more accurate **dynamic model** (Hall et al., *The Lancet*, 2011), published as the free **NIH Body Weight Planner**. It takes weight, sex, age, height and activity and predicts weight over time. NIH says it is for adults aged 18 or over and is not medical advice.
+
+**What this means for the example "100 kcal a day less takes about a month to lose a kg"**
+That is faster than even the simple rule gives. 100 kcal x 30 days = 3,000 kcal, which is only about 0.4 kg by the 3,500 rule, and the research says real weight loss is usually *less* than that. A better example for the app to show would be:
+
+| Daily deficit | Days per kg by the simple rule (best case) |
+|---|---|
+| 100 kcal | about 77 days |
+| 250 kcal | about 31 days |
+| 500 kcal | about 15 days (roughly 0.45 kg a week) |
+
+Treat these as an **upper limit on the speed**, not a promise. These are plain arithmetic from the 7,700 kcal per kg rule and are not taken from a study.
+
+**How I would build it**
+- Show the result as "up to about X kg a month, and probably slower as the weeks go on", not as a fixed date.
+- For better numbers, base the maths on the equations in the NIH model instead of the straight-line rule. The equations are published as a PDF on the NIH site (see the sources).
+- Warn when a deficit looks too large. The sources above say nothing about safe minimum calorie levels, so research those separately (for example NHS or NICE guidance) before choosing a limit.
+- Weight *gain* needs its own check, because the extra weight can be muscle as well as fat. I have not researched that yet.
+
+**Sources**
+- Hall KD, Sacks G, et al. "Quantification of the effect of energy imbalance on bodyweight." *The Lancet*, 2011. https://pmc.ncbi.nlm.nih.gov/articles/PMC3880593
+- Hall KD. "What is the required energy deficit per unit weight loss?" *Int J Obes*, 2008. https://pmc.ncbi.nlm.nih.gov/articles/PMC2376744
+- Hall KD, Chow CC. "Why is the 3500 kcal per pound weight loss rule wrong?" *Int J Obes*, 2013. https://pmc.ncbi.nlm.nih.gov/articles/PMC3859816
+- Thomas DM et al. 3,500 kcal rule compared with seven supervised weight loss experiments, *Int J Obes*, 2013. https://www.doi.org/10.1038/ijo.2013.51
+- NIH (NIDDK) Body Weight Planner and its research page. https://www.niddk.nih.gov/research-funding/at-niddk/labs-branches/laboratory-biological-modeling/integrative-physiology-section/research/body-weight-planner

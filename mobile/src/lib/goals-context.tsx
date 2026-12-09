@@ -1,4 +1,5 @@
-// Shares the daily goals between the tabs.
+// Shares the daily goals AND the person's details (weight, age, activity
+// level) between the tabs.
 //
 // The Today tab needs the goals (for the progress bars), the Summary tab
 // needs them (for the goal line) and the Settings tab changes them.
@@ -15,12 +16,15 @@ import {
   type ReactNode,
 } from 'react';
 
-import { getGoals, type Goals } from '@/lib/supabase';
+import { EMPTY_PROFILE, type Profile } from '@/lib/calories';
+import { getGoals, getProfile, type Goals } from '@/lib/supabase';
 
 type GoalsContextValue = {
   goals: Goals;                      // the current goals (null = not set)
   setGoals: (goals: Goals) => void;  // used by Settings after saving
   reloadGoals: () => Promise<void>;  // loads the goals again
+  profile: Profile;                  // weight, age, height, sex, usual activity
+  setProfile: (profile: Profile) => void; // used by Settings after saving
 };
 
 // The context starts empty (null); the provider below fills it in
@@ -33,6 +37,9 @@ export function GoalsProvider({ children }: { children: ReactNode }) {
     protein_goal_g: null,
   });
 
+  // The person's details (used for the calorie estimate and the Today tab)
+  const [profile, setProfile] = useState<Profile>(EMPTY_PROFILE);
+
   // useCallback keeps the same function between redraws
   const reloadGoals = useCallback(async () => {
 
@@ -40,6 +47,9 @@ export function GoalsProvider({ children }: { children: ReactNode }) {
 
     // null means the request failed: keep what we have
     if (saved) setGoals(saved);
+
+    const savedProfile = await getProfile();
+    if (savedProfile) setProfile(savedProfile);
 
   }, []);
 
@@ -49,7 +59,9 @@ export function GoalsProvider({ children }: { children: ReactNode }) {
   }, [reloadGoals]);
 
   return (
-    <GoalsContext.Provider value={{ goals, setGoals, reloadGoals }}>
+    <GoalsContext.Provider
+      value={{ goals, setGoals, reloadGoals, profile, setProfile }}
+    >
       {children}
     </GoalsContext.Provider>
   );

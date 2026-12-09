@@ -133,12 +133,21 @@ Deno.serve(async (req) => {
             role: 'system',
             content:
               'You estimate food nutrition from photographs. ' +
-              'Return JSON containing food_name (string), ' +
-              'calories (number), protein_g (number), ' +
-              'and notes (string). ' +
-              'Estimate the entire visible meal. ' +
-              'Explain uncertainty in notes. ' +
-              'Do not pretend to know exact portion sizes.',
+              'Base the estimate on what is actually visible in THIS photo, ' +
+              'not on typical portions. ' +
+              'Identify each separate food or drink item. For each one, judge ' +
+              'how much of the plate or container it covers and estimate its ' +
+              'weight in grams. ' +
+              'Use visible cues for scale: a standard dinner plate is about ' +
+              '26 to 27 cm across, and also use cutlery, glasses, cups and hands. ' +
+              'Return JSON containing items (an array with one entry per item, ' +
+              'each with name (string), grams (number), calories (number) and ' +
+              'protein_g (number)), food_name (a short name for the whole meal), ' +
+              'calories (number, the total of the items), protein_g (number, the ' +
+              'total of the items) and notes (string). ' +
+              'Write ONE short sentence in notes giving your main assumption, ' +
+              'for example: Assumed a 26 cm dinner plate. ' +
+              'Do not add general disclaimers or hedging.',
           },
           {
             role: 'user',
@@ -151,7 +160,7 @@ Deno.serve(async (req) => {
                 type: 'image_url',
                 image_url: {
                   url: `data:image/jpeg;base64,${base64}`,
-                  detail: 'low',
+                  detail: 'high',
                 },
               },
             ],

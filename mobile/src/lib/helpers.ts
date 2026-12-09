@@ -49,6 +49,14 @@ export function dayKey(date: Date) {
   return `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`;
 }
 
+// A date as "2026-12-09" (with leading zeros). This is the format the
+// database uses for a plain date, e.g. the daily_activity table.
+export function isoDay(date: Date) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
 // --------------------------------------------------
 // GOAL HELPERS
 // --------------------------------------------------

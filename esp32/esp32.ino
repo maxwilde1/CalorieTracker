@@ -13,6 +13,13 @@
 #include "HTTPClient.h" //library for making HTTP requests to a server, such as sending data or receiving data from a web API
 
 #include <WiFiClientSecure.h> // library for establishing secure HTTPS connections over Wi-Fi, allowing the ESP32 to communicate with servers using SSL/TLS encryption
+#include <WiFiMulti.h> // lets the ESP32 choose between several Wi-Fi networks (home, phone hotspot)
+
+
+// Libraries for DEEP SLEEP (see the "DEEP SLEEP" section further down)
+#include "driver/rtc_io.h" // lets us control pins while the chip is asleep
+#include "esp_sleep.h"     // the deep sleep functions themselves
+#include "esp_timer.h"     // a software timer, used as a safety net
 
 
 
@@ -40,11 +47,23 @@
 #define PCLK_GPIO_NUM     22
 
 
+//DEEP SLEEP SETTINGS
+// false = the ESP32 stays awake all the time (the original behaviour).
+// true  = the ESP32 sleeps between photos to save battery.
+// Keep this false while testing over USB, then switch it to true.
+const bool USE_DEEP_SLEEP = false;
+
+// Safety net: if a wake-up lasts longer than this (for example the Wi-Fi
+// hangs), the chip puts itself back to sleep so the battery is not drained.
+const unsigned long FAILSAFE_MS = 90000;
+
+
 //GLOBAL VARIABLES 
 //This creates a constant named BUTTON_PIN with the value 13.
 const int BUTTON_PIN = 13;
 //Global variable to keep track of the photo number
 int photoNumber = 1; 
+WiFiMulti wifiMulti; // holds the list of Wi-Fi networks we know
 // Global variable to keep track of Wi-Fi connection status
 bool wasWifiConnected = false;
 
@@ -255,57 +274,9 @@ Serial.println("NEW PHOTO UPLOAD: " + filename);
 };
 
 
-//FUNCTION - SETUP
-//setup() runs ONCE when the ESP32 is powered on or reset
-void setup() {
-  Serial.begin(115200);
-  Serial.println("Starting camera...");
-  delay(1000);
-
-
-  //INPUT_PULLUP tells the ESP32 to treat GPIO 13 as an input and use its internal pull-up resistor.
-  //this means button pressed = low and button released = high. This is because the internal pull-up resistor connects the pin to a high voltage level when the button is not pressed, and when the button is pressed, it connects the pin to ground (low voltage level).
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-
-  // Try connecting to Wi-Fi for up to 5 seconds, then continue offline
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD); //.begin() is a function provided by the WiFi library that intiises the wifi connection.
-  Serial.print("Connecting to Wi-Fi");
-
-  //attempts 10 times every 0.5s
-  int attempts = 0;
-
-  while (WiFi.status() != WL_CONNECTED && attempts < 10) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
-
-
-
-  Serial.println();
-
-
-  if (WiFi.status() == WL_CONNECTED) {
-   Serial.println("Wi-Fi connected!");
-   Serial.println(WiFi.localIP());
-  }   
-  else {
-    Serial.println("No Wi-Fi available. Continuing offline...");
-  }
-
-
-//SD_MMC.begin() = function provided by the SD_MMC library that initializes the SD card interface and mounts the file system on the SD card.
-  if (SD_MMC.begin("/sdcard", true)) {
-      Serial.println("SD card connected!");
-      listPhotos(); //runs function to list all photos on SD, once SD card is connected succefully
-  }   
-  else {
-  Serial.println("SD card failed!");
-  }
-
-
-
-
+//FUNCTION - INITIALISE CAMERA
+// Sets up the camera. Returns true if it worked, false if it failed.
+bool initCamera() {
   // Create a configuration object for the camera
   //camera_config_t is a predefined struct (structure) = data structure by the esp32 camera library, holds many different settings may include some ints some bools etc. 
   //config is the variable name
@@ -351,10 +322,234 @@ void setup() {
 
   if (result != ESP_OK) {
     Serial.printf("Camera failed: 0x%x\n", result);
-    return;
+    return false;
   }
 
   Serial.println("Camera initialised successfully!");
+  return true;
+}
+
+
+
+//FUNCTION - CONNECT TO WI-FI
+// Tries to join Wi-Fi, checking every 0.5 seconds up to "attempts" times.
+// Returns true if connected, false if not.
+bool connectWifi(int attempts) {
+  // Tell WiFiMulti which networks we know. This only needs doing once.
+  static bool networksAdded = false;
+  if (!networksAdded) {
+    wifiMulti.addAP(WIFI_SSID, WIFI_PASSWORD);
+    // The second network (phone hotspot) is optional: skip it if its name is empty
+    if (strlen(WIFI_SSID_2) > 0) {
+      wifiMulti.addAP(WIFI_SSID_2, WIFI_PASSWORD_2);
+    }
+    networksAdded = true;
+  }
+
+  Serial.print("Looking for a known Wi-Fi network...");
+
+  // run() scans for networks, picks the strongest one we know and connects.
+  // It waits up to the time given in milliseconds (attempts x 0.5 seconds).
+  wifiMulti.run(attempts * 500);
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Wi-Fi connected to: " + WiFi.SSID());
+    Serial.println(WiFi.localIP());
+    return true;
+  }
+
+  Serial.println("No Wi-Fi available. Continuing offline...");
+  return false;
+}
+
+
+
+//=============================================================
+// DEEP SLEEP
+//=============================================================
+// In deep sleep the ESP32 switches off almost everything and uses a tiny
+// fraction of the power. It "wakes" when the photo button is pressed.
+// IMPORTANT: waking up is like a reset. The program starts again from the
+// top of setup(), and normal variables are forgotten. That is fine here,
+// because every photo is saved on the SD card.
+//
+// One wake-up does this, then sleeps again:
+//   1. Button wake?  Take a photo and save it to the SD card.
+//   2. Photos waiting on the SD card?  Connect to Wi-Fi and upload them.
+//   3. Back to deep sleep.
+
+// Returns true if at least one .jpg is waiting on the SD card
+bool hasPendingPhotos() {
+  File root = SD_MMC.open("/");
+  if (!root) {
+    return false;
+  }
+
+  bool found = false;
+  File file = root.openNextFile();
+
+  while (file) {
+    if (!file.isDirectory() && String(file.name()).endsWith(".jpg")) {
+      found = true;
+      file.close();
+      break;
+    }
+    file.close();
+    file = root.openNextFile();
+  }
+
+  root.close();
+  return found;
+}
+
+
+// Tells the chip to wake up when the button (GPIO 13) is pressed.
+// GPIO 13 is one of the few pins that can wake the chip from deep sleep.
+void armButtonWake() {
+  // Keep the pull-up resistor switched on while asleep, so the pin reads
+  // HIGH until the button connects it to GND (LOW).
+  rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0); // 0 = wake when LOW
+}
+
+
+// Safety net: runs if a wake-up takes too long. It does the bare minimum,
+// because it runs in a small background task.
+void failsafeSleep(void *arg) {
+  armButtonWake();
+  esp_deep_sleep_start();
+}
+
+void armFailsafeTimer() {
+  esp_timer_create_args_t args = {};
+  args.callback = failsafeSleep;
+  args.name = "failsafe";
+
+  esp_timer_handle_t timer;
+  if (esp_timer_create(&args, &timer) == ESP_OK) {
+    esp_timer_start_once(timer, FAILSAFE_MS * 1000ULL); // microseconds
+  }
+}
+
+
+// Pins we froze before sleeping must be released after waking up
+void releaseSleepHolds() {
+  rtc_gpio_hold_dis((gpio_num_t)PWDN_GPIO_NUM); // camera power-down pin
+  rtc_gpio_hold_dis(GPIO_NUM_4);                // flash LED
+  rtc_gpio_deinit((gpio_num_t)BUTTON_PIN);      // back to a normal pin
+}
+
+
+// Shuts everything down tidily, then sleeps until the button is pressed
+void goToSleep() {
+  Serial.println("Going to deep sleep. Press the photo button to wake up.");
+  Serial.flush();
+
+  // If the button is still held down, wait for release (max 5 seconds).
+  // Otherwise the chip would wake up again immediately.
+  unsigned long start = millis();
+  while (digitalRead(BUTTON_PIN) == LOW && millis() - start < 5000) {
+    delay(10);
+  }
+
+  SD_MMC.end();                // finish any SD card writes
+  esp_camera_deinit();         // stop the camera driver
+  WiFi.disconnect(true);       // leave Wi-Fi
+  WiFi.mode(WIFI_OFF);         // switch the Wi-Fi radio off
+
+  // Put the camera in power-down and keep it that way during sleep
+  pinMode(PWDN_GPIO_NUM, OUTPUT);
+  digitalWrite(PWDN_GPIO_NUM, HIGH);
+  rtc_gpio_hold_en((gpio_num_t)PWDN_GPIO_NUM);
+
+  // Make sure the bright flash LED (GPIO 4) stays off
+  pinMode(4, OUTPUT);
+  digitalWrite(4, LOW);
+  rtc_gpio_hold_en(GPIO_NUM_4);
+
+  armButtonWake();
+  esp_deep_sleep_start();      // the chip stops here
+}
+
+
+// One complete wake-up: photo (if the button woke us), upload, sleep
+void runSleepCycle() {
+  armFailsafeTimer();
+  releaseSleepHolds();
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // Why did we wake up? The button, or power just came on / reset?
+  bool buttonWake = (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0);
+
+  if (buttonWake) {
+    Serial.println("Woken by the photo button.");
+  } else {
+    Serial.println("Power on or reset. No photo taken. Press the button to take one.");
+  }
+
+  bool sdOk = SD_MMC.begin("/sdcard", true);
+  if (!sdOk) {
+    Serial.println("SD card failed!");
+  }
+
+  // Take the photo first, so the picture is captured as quickly as possible.
+  // Wi-Fi is not connected yet, so takePhoto() only saves it to the SD card.
+  if (sdOk && buttonWake) {
+    if (initCamera()) {
+      takePhoto();
+    }
+  }
+
+  // Only switch on Wi-Fi (which uses a lot of power) if there is something to send
+  if (sdOk && hasPendingPhotos()) {
+    if (connectWifi(20)) { // up to 10 seconds
+      uploadPendingPhotos();
+    }
+  }
+
+  goToSleep();
+}
+
+
+
+//FUNCTION - SETUP
+//setup() runs ONCE when the ESP32 is powered on or reset
+void setup() {
+  Serial.begin(115200);
+  Serial.println("Starting camera...");
+  delay(USE_DEEP_SLEEP ? 100 : 1000);
+
+
+  //INPUT_PULLUP tells the ESP32 to treat GPIO 13 as an input and use its internal pull-up resistor.
+  //this means button pressed = low and button released = high. This is because the internal pull-up resistor connects the pin to a high voltage level when the button is not pressed, and when the button is pressed, it connects the pin to ground (low voltage level).
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // DEEP SLEEP MODE: do one job, then go back to sleep.
+  // runSleepCycle() never returns normally, because it ends in deep sleep.
+  if (USE_DEEP_SLEEP) {
+    runSleepCycle();
+    return;
+  }
+
+  // Try connecting to Wi-Fi for up to 5 seconds, then continue offline
+  connectWifi(10);
+
+
+//SD_MMC.begin() = function provided by the SD_MMC library that initializes the SD card interface and mounts the file system on the SD card.
+  if (SD_MMC.begin("/sdcard", true)) {
+      Serial.println("SD card connected!");
+      listPhotos(); //runs function to list all photos on SD, once SD card is connected succefully
+  }   
+  else {
+  Serial.println("SD card failed!");
+  }
+
+
+
+
+  initCamera();
 
 
 
@@ -377,6 +572,15 @@ void loop() {
   }
 
   wasWifiConnected = wifiConnected;
+
+  // Not connected? Look for a known network again every 30 seconds, so
+  // switching your phone hotspot on later still works. (This pauses the
+  // loop for up to 5 seconds, so a very quick button press could be missed.)
+  static unsigned long lastWifiTry = 0;
+  if (!wifiConnected && millis() - lastWifiTry > 30000) {
+    lastWifiTry = millis();
+    connectWifi(10);
+  }
 
 
       //digitalRead() = function that detects whether a GPIO pin is high or low

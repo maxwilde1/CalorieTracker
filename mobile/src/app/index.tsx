@@ -4,7 +4,7 @@
 // now have their own tabs.)
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { View, TextInput, Button, Alert } from 'react-native';
+import { View, TextInput, Button, Alert, Pressable } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 
 // The native date and time picker (installed with expo install)
@@ -13,11 +13,19 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { Text, useThemeColors } from '@/components/app-text';
 import { Screen } from '@/components/screen';
 import { useGoals } from '@/lib/goals-context';
-import { formatDayLabel, goalProgress, isSameDay } from '@/lib/helpers';
+import {
+  ACTIVITY_LEVELS,
+  DAY_ACTIVITY,
+  DEFAULT_DAY_ACTIVITY,
+  adjustmentText,
+} from '@/lib/calories';
+import { formatDayLabel, goalProgress, isSameDay, isoDay } from '@/lib/helpers';
 import {
   deleteMeal,
+  getDailyActivity,
   getDailyTotals,
   getMealsByDate,
+  saveDailyActivity,
   updateMeal,
 } from '@/lib/supabase';
 import type { SavedMeal } from '@/lib/types';
@@ -31,8 +39,15 @@ export default function TodayScreen() {
   // Colours for the current light or dark mode
   const colors = useThemeColors();
 
-  // The daily goals (they are loaded once for all the tabs)
-  const { goals } = useGoals();
+  // The daily goals and the person's details (loaded once for all the tabs)
+  const { goals, profile } = useGoals();
+
+  // How active the selected day was: an index into DAY_ACTIVITY
+  // (0 Nothing, 1 Light, 2 Average, 3 Higher, 4 Heavy). Average is the default.
+  const [dayActivity, setDayActivity] = useState(DEFAULT_DAY_ACTIVITY);
+
+  // True once the user taps a choice, so a slow load never overwrites it
+  const activityTouched = useRef(false);
 
   // Stores the calorie and protein totals for the selected day
   const [dailyTotals, setDailyTotals] = useState({
@@ -105,6 +120,22 @@ export default function TodayScreen() {
     setDailyTotals({ calories: 0, protein_g: 0 });
 
     refreshDay(selectedDate, true);
+
+    // Load the activity level saved for this day (Average if none is saved)
+    setDayActivity(DEFAULT_DAY_ACTIVITY);
+    activityTouched.current = false;
+    const dayText = isoDay(selectedDate);
+
+    getDailyActivity(dayText).then((level) => {
+      // Ignore the answer if the user has moved to another day or tapped a choice
+      if (
+        level !== null &&
+        !activityTouched.current &&
+        isoDay(selectedDateRef.current) === dayText
+      ) {
+        setDayActivity(level);
+      }
+    });
 
   }, [selectedDate]);
 
@@ -206,6 +237,44 @@ export default function TodayScreen() {
   }
 
 
+
+
+  // --------------------------------------------------
+  // ACTIVITY FOR THE DAY
+  // --------------------------------------------------
+
+  // How many calories this day's activity adds or removes
+  const calorieAdjustment = DAY_ACTIVITY[dayActivity].adjustment;
+
+  // The calorie goal for the selected day (never below 0)
+  const adjustedCalorieGoal =
+    goals.calorie_goal === null
+      ? null
+      : Math.max(0, goals.calorie_goal + calorieAdjustment);
+
+  // Called when one of the five activity buttons is tapped
+  async function handleDayActivity(level: number) {
+
+    if (level === dayActivity) return;
+
+    const previous = dayActivity;
+    const dayText = isoDay(selectedDate);
+
+    // Show the change straight away, then save it
+    activityTouched.current = true;
+    setDayActivity(level);
+
+    const saved = await saveDailyActivity(dayText, level);
+
+    // If saving failed, go back to the old choice (unless the day changed)
+    if (!saved && isoDay(selectedDateRef.current) === dayText) {
+      setDayActivity(previous);
+      Alert.alert(
+        'Could not save',
+        'Your activity for this day was not saved. Check the daily_activity table exists in Supabase and that you are online.'
+      );
+    }
+  }
 
 
   // Shows a progress bar under a daily total (or nothing if no goal is set)
@@ -517,7 +586,7 @@ export default function TodayScreen() {
           </Text>
 
           {/* NEW: progress towards the daily calorie goal */}
-          {renderGoalProgress(dailyTotals.calories, goals.calorie_goal, 'kcal')}
+          {renderGoalProgress(dailyTotals.calories, adjustedCalorieGoal, 'kcal')}
 
         </View>
 
@@ -552,6 +621,79 @@ export default function TodayScreen() {
 
         </View>
 
+      </View>
+
+
+      {/* ------------------------------------------ */}
+      {/* ACTIVITY FOR THE DAY                        */}
+      {/* ------------------------------------------ */}
+
+      <View
+        style={{
+          padding: 12,
+          borderWidth: 1,
+          borderColor: '#888888',
+          borderRadius: 12,
+          marginBottom: 20,
+        }}
+      >
+        <Text style={{ fontWeight: 'bold' }}>
+          {isSameDay(selectedDate, new Date()) ? "Today's activity" : 'Activity on this day'}
+        </Text>
+
+        {/* The five choices. The small number is the calories added or removed. */}
+        <View style={{ flexDirection: 'row', gap: 6, marginTop: 8 }}>
+          {DAY_ACTIVITY.map((option, index) => {
+            const selected = index === dayActivity;
+            return (
+              <Pressable
+                key={option.name}
+                onPress={() => handleDayActivity(index)}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                style={{
+                  flex: 1,
+                  paddingVertical: 8,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: selected ? '#257de0' : '#888888',
+                  backgroundColor: selected ? '#257de022' : 'transparent',
+                  alignItems: 'center',
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: selected ? 'bold' : 'normal' }}>
+                  {option.name}
+                </Text>
+                <Text style={{ fontSize: 10, marginTop: 2 }}>
+                  {option.adjustment > 0 ? `+${option.adjustment}` : String(option.adjustment)}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={{ marginTop: 8 }}>
+          {DAY_ACTIVITY[dayActivity].description}
+        </Text>
+
+        {/* A reminder of what "Average" means, based on the Settings level */}
+        <Text style={{ fontSize: 12, marginTop: 6 }}>
+          Average means a normal day for you
+          {profile.activity_level !== null
+            ? `, based on your usual activity in Settings (${profile.activity_level}: ${ACTIVITY_LEVELS[profile.activity_level].description}).`
+            : '. Set your usual activity in Settings first.'}
+          {' '}For example, if you usually work out for an hour every day and you
+          did today, choose Average. Choose a higher or lower option only when
+          the day was different from your usual.
+        </Text>
+
+        <Text style={{ fontSize: 12, marginTop: 6, fontWeight: 'bold' }}>
+          {adjustedCalorieGoal === null
+            ? 'Set a calorie goal in Settings to see it adjusted for the day.'
+            : calorieAdjustment === 0
+              ? `Calorie goal for this day: ${adjustedCalorieGoal} kcal (your usual goal)`
+              : `Calorie goal for this day: ${adjustedCalorieGoal} kcal (${goals.calorie_goal} ${adjustmentText(calorieAdjustment)})`}
+        </Text>
       </View>
 
 
