@@ -3,7 +3,9 @@
 // The root layout shows it whenever nobody is logged in.
 
 import { useState } from 'react';
-import { View, TextInput, Button, Alert } from 'react-native';
+import { View, TextInput, Button } from 'react-native';
+
+import { showAlert } from '@/lib/show-alert';
 
 import { Text, useThemeColors } from '@/components/app-text';
 import {
@@ -66,11 +68,11 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
         onLoggedIn();
         setPassword('');
 
-        Alert.alert('Success!', 'You are logged in!');
+        showAlert('Success!', 'You are logged in!');
 
       } else {
 
-        Alert.alert(
+        showAlert(
           'Login failed',
           'Check your email and password.'
         );
@@ -78,7 +80,7 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
 
     } catch {
 
-      Alert.alert(
+      showAlert(
         'Error',
         'Something went wrong during login.'
       );
@@ -103,7 +105,7 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
     const trimmed = email.trim();
 
     if (trimmed === '') {
-      Alert.alert('Email needed', 'Please enter your email address.');
+      showAlert('Email needed', 'Please enter your email address.');
       return;
     }
 
@@ -115,7 +117,7 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
       if (sent) {
         setAuthMode('enter-code');
       } else {
-        Alert.alert(
+        showAlert(
           'Could not send the code',
           'Check the email address, wait a minute, and try again.'
         );
@@ -132,13 +134,13 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
     if (resetBusy) return;
 
     if (resetCode.trim() === '') {
-      Alert.alert('Code needed', 'Enter the code from the email.');
+      showAlert('Code needed', 'Enter the code from the email.');
       return;
     }
 
     // Supabase's default minimum password length is 6
     if (newPassword.length < 6) {
-      Alert.alert('Password too short', 'Use at least 6 characters.');
+      showAlert('Password too short', 'Use at least 6 characters.');
       return;
     }
 
@@ -152,7 +154,7 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
       );
 
       if (result === 'bad-code') {
-        Alert.alert(
+        showAlert(
           'Code not accepted',
           'The code may be wrong or expired. You can ask for a new one.'
         );
@@ -167,9 +169,9 @@ export default function LoginScreen({ onLoggedIn }: { onLoggedIn: () => void }) 
       setPassword('');
 
       if (result === 'ok') {
-        Alert.alert('Password changed', 'You are now logged in.');
+        showAlert('Password changed', 'You are now logged in.');
       } else {
-        Alert.alert(
+        showAlert(
           'Logged in, but...',
           'The code worked, but your new password was not saved. Try again from the login screen.'
         );

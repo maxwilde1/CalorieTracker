@@ -507,6 +507,72 @@ export async function saveGoals(
 
 
 // --------------------------------------------------
+// ADD A MEAL BY HAND (photo, title, description, calories)
+// --------------------------------------------------
+
+// What the "Add a meal" form sends. Anything left out (null or '') is
+// estimated by OpenAI on the server. Numbers that ARE given are kept exactly.
+export type AddMealInput = {
+  title: string;
+  description: string;
+  calories: number | null;
+  protein_g: number | null;
+  image_base64: string | null;   // a JPEG as base64 text
+  eaten_at: string;              // when it was eaten (ISO text)
+};
+
+export type AddMealResult =
+  | {
+      ok: true;
+      meal: {
+        id: string;
+        food_name: string;
+        calories: number;
+        protein_g: number;
+        eaten_at: string;
+      };
+      calories_estimated: boolean;   // true if OpenAI worked the calories out
+      protein_estimated: boolean;
+    }
+  | { ok: false; message: string };
+
+// Sends the meal to the add-meal Edge Function, which saves it
+export async function addMeal(input: AddMealInput): Promise<AddMealResult> {
+
+  const { data, error } = await supabase.functions.invoke('add-meal', {
+    method: 'POST',
+    body: input,
+  });
+
+  if (error) {
+    console.log('Add meal failed:', error.message);
+
+    let message =
+      'Could not add the meal. Check your internet connection and try again.';
+
+    // When the server answers with an error, its own explanation is in
+    // error.context (a Response object). Show that to the person.
+    try {
+      const response = (error as { context?: Response }).context;
+      const body = response ? await response.json() : null;
+      if (body?.error) message = String(body.error);
+    } catch {
+      // keep the general message
+    }
+
+    return { ok: false, message };
+  }
+
+  return {
+    ok: true,
+    meal: data.meal,
+    calories_estimated: !!data.calories_estimated,
+    protein_estimated: !!data.protein_estimated,
+  };
+}
+
+
+// --------------------------------------------------
 // PROFILE (weight, age, height, sex, usual activity)
 // --------------------------------------------------
 

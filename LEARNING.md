@@ -1906,3 +1906,39 @@ Treat these as an **upper limit on the speed**, not a promise. These are plain a
 - Hall KD, Chow CC. "Why is the 3500 kcal per pound weight loss rule wrong?" *Int J Obes*, 2013. https://pmc.ncbi.nlm.nih.gov/articles/PMC3859816
 - Thomas DM et al. 3,500 kcal rule compared with seven supervised weight loss experiments, *Int J Obes*, 2013. https://www.doi.org/10.1038/ijo.2013.51
 - NIH (NIDDK) Body Weight Planner and its research page. https://www.niddk.nih.gov/research-funding/at-niddk/labs-branches/laboratory-biological-modeling/integrative-physiology-section/research/body-weight-planner
+
+---
+
+## Adding meals by hand, and putting the app on the web
+
+### Add a meal (food the ESP32 did not photograph)
+
+**What it does.** On the Today tab, "+ Add a meal" opens a form with a photo (taken or chosen on the phone), a title, a description, calories, protein and "when eaten". Any mix works:
+- Photo, title and/or description only: OpenAI estimates calories and protein.
+- Calories typed in, nothing else missing: the meal is logged straight in, no AI.
+- Calories typed in but no protein: only the protein is estimated.
+- Numbers you type are **never changed** by the AI.
+
+**New pieces**
+- `supabase/functions/add-meal/index.ts`: a new Edge Function. It checks who is logged in, checks every field, asks OpenAI only if something is missing, saves the photo in the person's own photo folder, then saves the meal. If saving the meal fails it removes the photo again, so no orphan photos are left.
+- `addMeal()` in `src/lib/supabase.ts`: calls that function. When the server replies with an error, the message is read from `error.context` so the person sees the real reason (for example "That photo does not look like food").
+- `src/components/add-meal-form.tsx`: the form.
+- `expo-image-picker`: the package that opens the camera or photo library. It must be installed once with `npx expo install expo-image-picker`.
+
+**Database change.** A meal without a photo has no `photo_filename`, so that column must allow empty values. Run once in the Supabase SQL editor:
+```sql
+alter table public.meals alter column photo_filename drop not null;
+```
+The unique rule on `(user_id, photo_filename)` still works: the database treats each empty value as different, so many hand-typed meals are fine.
+
+**Concepts**
+- A photo is sent to the function as **base64**: the picture turned into text so it fits inside JSON. The picker is asked for `quality: 0.5` to keep the file small.
+- The function uses the person's login to find out WHO they are, then uses the more powerful service key only to write into THAT person's own folder and rows.
+- A hand-added meal with a photo shows in the Photos tab as already analysed, because the meal row stores the photo's filename.
+
+### Running the app as a website (Vercel)
+
+- `npx expo export -p web` turns the app into a static website in the `dist` folder (ignored by git).
+- `mobile/vercel.json` tells Vercel how to build it and to send every address to `index.html`, so refreshing on a page like `/photos` still works. `mobile/public/` is copied into `dist`, which is why it also holds a `vercel.json` (and `_redirects` for Netlify).
+- **Fixed for the web:** React Native's `Alert.alert()` does nothing in a browser, so pop-ups, Delete confirmations and Log out confirmations would silently fail. All screens now call `showAlert()` (`src/lib/show-alert.ts`), which uses the normal pop-up on a phone and `window.alert` / `window.confirm` in a browser. Expo picks `show-alert.web.ts` automatically on the web, the same way it picks `date-time-field.web.tsx` for the date picker.
+- **Concept:** a file ending in `.web.tsx` / `.web.ts` replaces the normal file on the website only.

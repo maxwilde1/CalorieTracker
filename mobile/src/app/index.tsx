@@ -4,13 +4,15 @@
 // now have their own tabs.)
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { View, TextInput, Button, Alert, Pressable } from 'react-native';
+import { View, TextInput, Button, Pressable } from 'react-native';
+
+import { showAlert } from '@/lib/show-alert';
 import { useFocusEffect } from 'expo-router';
 
-// The native date and time picker (installed with expo install)
-import DateTimePicker from '@react-native-community/datetimepicker';
-
 import { Text, useThemeColors } from '@/components/app-text';
+// Date and time picker (the phone and the website each have their own version)
+import { DateTimeField } from '@/components/date-time-field';
+import { AddMealForm } from '@/components/add-meal-form';
 import { Screen } from '@/components/screen';
 import { useGoals } from '@/lib/goals-context';
 import {
@@ -49,6 +51,9 @@ export default function TodayScreen() {
 
   // True once the user taps a choice, so a slow load never overwrites it
   const activityTouched = useRef(false);
+
+  // True while the "Add a meal" form is open
+  const [addingMeal, setAddingMeal] = useState(false);
 
   // Stores the calorie and protein totals for the selected day
   const [dailyTotals, setDailyTotals] = useState({
@@ -274,10 +279,36 @@ export default function TodayScreen() {
     // If saving failed, go back to the old choice (unless the day changed)
     if (!saved && isoDay(selectedDateRef.current) === dayText) {
       setDayActivity(previous);
-      Alert.alert(
+      showAlert(
         'Could not save',
         'Your activity for this day was not saved. Check the daily_activity table exists in Supabase and that you are online.'
       );
+    }
+  }
+
+
+  // --------------------------------------------------
+  // ADD A MEAL BY HAND
+  // --------------------------------------------------
+
+  // The time a new meal starts with: now if you are looking at today,
+  // otherwise midday on the day you are looking at
+  function newMealTime() {
+    if (isSameDay(selectedDate, new Date())) return new Date();
+    const midday = new Date(selectedDate);
+    midday.setHours(12, 0, 0, 0);
+    return midday;
+  }
+
+  // Called by the form after a meal is saved
+  function handleMealAdded(eatenAt: Date) {
+    setAddingMeal(false);
+
+    if (!isSameDay(eatenAt, selectedDate)) {
+      // The meal belongs to another day: show that day (the effect reloads it)
+      setSelectedDate(eatenAt);
+    } else {
+      refreshDay(selectedDate, false);
     }
   }
 
@@ -361,7 +392,7 @@ export default function TodayScreen() {
     // CHECK 1: the name must not be empty
     const name = editName.trim();
     if (name === '') {
-      Alert.alert('Name needed', 'Please enter a name for the meal.');
+      showAlert('Name needed', 'Please enter a name for the meal.');
       return;
     }
 
@@ -378,7 +409,7 @@ export default function TodayScreen() {
       !Number.isFinite(calories) || !Number.isFinite(protein) ||
       calories < 0 || protein < 0
     ) {
-      Alert.alert(
+      showAlert(
         'Check the numbers',
         'Calories and protein must be numbers of 0 or more.'
       );
@@ -388,7 +419,7 @@ export default function TodayScreen() {
     // CHECK 3: the meal cannot have been eaten in the future.
     // One minute of slack covers a picker value set to "right now".
     if (editEatenAt.getTime() > Date.now() + 60 * 1000) {
-      Alert.alert('Check the time', 'A meal cannot be eaten in the future.');
+      showAlert('Check the time', 'A meal cannot be eaten in the future.');
       return;
     }
 
@@ -409,7 +440,7 @@ export default function TodayScreen() {
       });
 
       if (!updated) {
-        Alert.alert(
+        showAlert(
           'Could not save',
           'Your changes were not saved. If this keeps happening, the database may not allow editing yet.'
         );
@@ -452,7 +483,7 @@ export default function TodayScreen() {
   function handleDeleteMeal(meal: SavedMeal) {
 
     // Ask first, because a deleted meal cannot be brought back
-    Alert.alert(
+    showAlert(
       'Delete this meal?',
       `"${meal.food_name}" (${Math.round(meal.calories)} kcal) will be removed from your diary.`,
       [
@@ -468,7 +499,7 @@ export default function TodayScreen() {
               const deleted = await deleteMeal(meal.id);
 
               if (!deleted) {
-                Alert.alert(
+                showAlert(
                   'Could not delete',
                   'The meal was not deleted. If this keeps happening, the database may not allow deleting yet.'
                 );
@@ -705,6 +736,23 @@ export default function TodayScreen() {
       </View>
 
 
+      {/* ------------------------------------------ */}
+      {/* ADD A MEAL (not photographed by the ESP32)  */}
+      {/* ------------------------------------------ */}
+
+      {addingMeal ? (
+        <AddMealForm
+          defaultEatenAt={newMealTime()}
+          onSaved={handleMealAdded}
+          onCancel={() => setAddingMeal(false)}
+        />
+      ) : (
+        <View style={{ alignItems: 'flex-start', marginBottom: 20 }}>
+          <Button title="+ Add a meal" onPress={() => setAddingMeal(true)} />
+        </View>
+      )}
+
+
       {/* Food diary for the selected day */}
       <Text
         style={{
@@ -794,16 +842,10 @@ export default function TodayScreen() {
                   >
                     <Text style={{ fontSize: 13 }}>When eaten</Text>
 
-                    <DateTimePicker
+                    <DateTimeField
                       value={editEatenAt}
-                      mode="datetime"
-                      display="compact"
-                      locale="en-GB"
-                      maximumDate={new Date()}
-                      onChange={(_event, date) => {
-                        // date is undefined if the user cancels
-                        if (date) setEditEatenAt(date);
-                      }}
+                      onChange={setEditEatenAt}
+                      maxDate={new Date()}
                     />
                   </View>
 

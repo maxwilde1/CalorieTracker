@@ -2,7 +2,9 @@
 // (The goals form used to be hidden behind a "Goals" button on the home screen.)
 
 import { useEffect, useState } from 'react';
-import { Alert, Button, Pressable, TextInput, View } from 'react-native';
+import { Button, Pressable, TextInput, View } from 'react-native';
+
+import { showAlert } from '@/lib/show-alert';
 
 import { Text, useThemeColors } from '@/components/app-text';
 import { ActivitySlider } from '@/components/activity-slider';
@@ -105,7 +107,7 @@ export default function SettingsScreen() {
     if (savingProfile) return;
 
     if (!isProfileComplete(formProfile)) {
-      Alert.alert(
+      showAlert(
         'Check your details',
         `Weight ${LIMITS.weight_kg.min}-${LIMITS.weight_kg.max} kg, age ${LIMITS.age.min}-${LIMITS.age.max}, ` +
         `height ${LIMITS.height_cm.min}-${LIMITS.height_cm.max} cm, and choose male or female.`
@@ -119,7 +121,7 @@ export default function SettingsScreen() {
       const saved = await saveProfile(formProfile);
 
       if (!saved) {
-        Alert.alert(
+        showAlert(
           'Could not save',
           'Your details were not saved. Check the user_profile table exists in Supabase and that you are online.'
         );
@@ -129,7 +131,7 @@ export default function SettingsScreen() {
       // Share the saved details with the other tabs
       setProfile(formProfile);
 
-      Alert.alert('Saved', 'Your details are saved.');
+      showAlert('Saved', 'Your details are saved.');
 
     } finally {
       setSavingProfile(false);
@@ -152,7 +154,7 @@ export default function SettingsScreen() {
       const saved = await saveGoals(estimate.total, goals.protein_goal_g);
 
       if (!saved) {
-        Alert.alert(
+        showAlert(
           'Could not save goal',
           'Your goal was not saved. Check you are online and try again.'
         );
@@ -162,7 +164,7 @@ export default function SettingsScreen() {
       setGoals({ calorie_goal: estimate.total, protein_goal_g: goals.protein_goal_g });
       setGoalCaloriesText(String(estimate.total));
 
-      Alert.alert('Calorie goal updated', `Your calorie goal is now ${estimate.total} kcal.`);
+      showAlert('Calorie goal updated', `Your calorie goal is now ${estimate.total} kcal.`);
 
     } finally {
       setSavingGoals(false);
@@ -183,7 +185,7 @@ export default function SettingsScreen() {
     const protein = parseGoal(goalProteinText, 1000);
 
     if (!calories.ok || !protein.ok) {
-      Alert.alert(
+      showAlert(
         'Check the numbers',
         'Goals must be whole numbers above 0. Leave a box empty for no goal.'
       );
@@ -196,7 +198,7 @@ export default function SettingsScreen() {
       const saved = await saveGoals(calories.value, protein.value);
 
       if (!saved) {
-        Alert.alert(
+        showAlert(
           'Could not save goals',
           'Your goals were not saved. Check the user_goals table exists in Supabase and that you are online.'
         );
@@ -209,7 +211,7 @@ export default function SettingsScreen() {
         protein_goal_g: protein.value,
       });
 
-      Alert.alert('Goals saved', 'The Today and Summary tabs now use them.');
+      showAlert('Goals saved', 'The Today and Summary tabs now use them.');
 
     } finally {
       setSavingGoals(false);
@@ -223,7 +225,7 @@ export default function SettingsScreen() {
 
   function handleLogout() {
 
-    Alert.alert(
+    showAlert(
       'Log out?',
       'You will need your email and password to log back in.',
       [
@@ -238,7 +240,7 @@ export default function SettingsScreen() {
             // When it works, the login listener in _layout.tsx sees the
             // change and shows the login screen by itself.
             if (!loggedOut) {
-              Alert.alert('Could not log out', 'Please try again.');
+              showAlert('Could not log out', 'Please try again.');
             }
           },
         },

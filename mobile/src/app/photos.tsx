@@ -2,7 +2,9 @@
 // Pull down on the list to check for new photos.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, Button, FlatList, Image, RefreshControl, View } from 'react-native';
+import { Button, FlatList, Image, RefreshControl, View } from 'react-native';
+
+import { showAlert } from '@/lib/show-alert';
 import { useFocusEffect } from 'expo-router';
 
 import { Text } from '@/components/app-text';
@@ -82,6 +84,9 @@ export default function PhotosScreen() {
     // Meals come back newest first, so the first one we see for a
     // photo is the newest saved result for it
     for (const meal of meals) {
+      // Meals added by hand without a photo have no filename: skip them
+      if (!meal.photo_filename) continue;
+
       if (!savedAnalyses[meal.photo_filename]) {
         savedAnalyses[meal.photo_filename] = {
           food_name: meal.food_name,
@@ -145,7 +150,7 @@ export default function PhotosScreen() {
       const result = await analysePhoto(filename);
 
       if (!result) {
-        Alert.alert('Analysis failed', 'Could not analyse this photo.');
+        showAlert('Analysis failed', 'Could not analyse this photo.');
         return;
       }
 
@@ -160,12 +165,12 @@ export default function PhotosScreen() {
       const saved = await saveMeal(filename, result);
 
       if (saved) {
-        Alert.alert(
+        showAlert(
           'Meal saved!',
           'Your calorie and protein estimates are saved.'
         );
       } else {
-        Alert.alert(
+        showAlert(
           'Save failed',
           'Analysis worked, but the meal was not saved.'
         );
@@ -174,7 +179,7 @@ export default function PhotosScreen() {
     } catch (error) {
 
       console.log('Analysis error:', error);
-      Alert.alert('Error', 'Something went wrong.');
+      showAlert('Error', 'Something went wrong.');
 
     } finally {
 
